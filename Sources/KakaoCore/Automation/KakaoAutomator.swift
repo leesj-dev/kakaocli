@@ -34,8 +34,11 @@ public final class KakaoAutomator {
             Thread.sleep(forTimeInterval: 0.3)
         }
 
-        // 4. Ensure we're on the Chats tab
-        if let chatroomsTab = AXHelpers.findFirst(mainWindow, role: "AXCheckBox", identifier: "chatrooms") {
+        // 4. Ensure we're on the Chats tab (bounded depth to avoid AX tree storms on 26.x)
+        let chatroomsTab =
+            AXHelpers.findFirst(mainWindow, role: "AXButton", identifier: "chatrooms", maxDepth: 3) ??
+            AXHelpers.findFirst(mainWindow, role: "AXCheckBox", identifier: "chatrooms", maxDepth: 3)
+        if let chatroomsTab {
             _ = AXHelpers.performAction(chatroomsTab, kAXPressAction as String)
             Thread.sleep(forTimeInterval: 0.3)
         }
@@ -52,10 +55,14 @@ public final class KakaoAutomator {
             }
             row = selfRow
         } else {
-            guard let chatRow = AXHelpers.findChatRow(table, chatName: chatName) else {
+            switch AXHelpers.lookupChatRow(table, chatName: chatName) {
+            case .found(let chatRow):
+                row = chatRow
+            case .notFound:
                 throw AutomationError.chatNotFound(chatName)
+            case .ambiguous(let names):
+                throw AutomationError.ambiguousChat(chatName, names)
             }
-            row = chatRow
         }
 
         // 6. Open the chat via AX row selection + Enter (works even when off-screen).
@@ -140,6 +147,7 @@ public final class KakaoAutomator {
 public enum AutomationError: Error, CustomStringConvertible {
     case noWindows
     case chatNotFound(String)
+    case ambiguousChat(String, [String])
     case inputFieldNotFound
     case sendFailed(String)
 
@@ -149,6 +157,9 @@ public enum AutomationError: Error, CustomStringConvertible {
             return "KakaoTalk has no open windows"
         case .chatNotFound(let name):
             return "Chat '\(name)' not found in the chat list"
+        case .ambiguousChat(let name, let candidates):
+            let list = candidates.map { "  - \($0)" }.joined(separator: "\n")
+            return "Chat name '\(name)' matches \(candidates.count) chats — use the full name:\n\(list)"
         case .inputFieldNotFound:
             return "Could not find the message input field"
         case .sendFailed(let msg):

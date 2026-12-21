@@ -16,7 +16,13 @@ public enum KakaoAppState: String, Sendable {
 public enum AppLifecycle {
 
     public static let bundleId = KakaoAutomator.bundleId
-    public static let appPath = "/Applications/KakaoTalk.app"
+    /// Resolve the installed app path by bundle id (handles localized names like "카카오톡.app").
+    public static let appPath: String = {
+        if let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleId) {
+            return url.path
+        }
+        return "/Applications/KakaoTalk.app"
+    }()
 
     // MARK: - State Detection
 
@@ -85,7 +91,8 @@ public enum AppLifecycle {
             if title.lowercased().contains("log in") || title == "로그인" {
                 return .loginScreen
             }
-            if AXHelpers.findFirst(window, role: "AXImage", identifier: "Logo") != nil {
+            // Limit search depth to avoid AX tree storms on KakaoTalk 26.x with large chat lists.
+            if AXHelpers.findFirst(window, role: "AXImage", identifier: "Logo", maxDepth: 3) != nil {
                 return .loginScreen
             }
             if AXHelpers.chatListTable(window) != nil {
@@ -94,8 +101,8 @@ public enum AppLifecycle {
             return .loggedIn
         }
         // Check for update dialog
-        if AXHelpers.findFirst(window, role: "AXButton", text: "update") != nil ||
-           AXHelpers.findFirst(window, role: "AXButton", text: "업데이트") != nil {
+        if AXHelpers.findFirst(window, role: "AXButton", text: "update", maxDepth: 4) != nil ||
+           AXHelpers.findFirst(window, role: "AXButton", text: "업데이트", maxDepth: 4) != nil {
             return .updateRequired
         }
         return .loginScreen

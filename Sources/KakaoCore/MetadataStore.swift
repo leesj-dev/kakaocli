@@ -14,16 +14,30 @@ public final class MetadataStore {
 
     private let filePath: String
     private var chats: [String: ChatInfo]
+    private var loadError: Error?
 
-    public init() {
-        let dir = FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent(".kakaocli")
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        filePath = dir.appendingPathComponent("metadata.json").path
+    public init(path: String? = nil) {
+        if let path {
+            filePath = path
+        } else {
+            let dir = FileManager.default.homeDirectoryForCurrentUser
+                .appendingPathComponent(".kakaocli")
+            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            filePath = dir.appendingPathComponent("metadata.json").path
+        }
 
-        if let data = FileManager.default.contents(atPath: filePath),
-           let decoded = try? JSONDecoder().decode([String: ChatInfo].self, from: data) {
-            chats = decoded
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+
+        if FileManager.default.fileExists(atPath: filePath) {
+            do {
+                let data = try Data(contentsOf: URL(fileURLWithPath: filePath))
+                chats = try decoder.decode([String: ChatInfo].self, from: data)
+            } catch {
+                // Preserve the existing file on disk instead of silently overwriting it.
+                chats = [:]
+                loadError = error
+            }
         } else {
             chats = [:]
         }
@@ -50,11 +64,14 @@ public final class MetadataStore {
     }
 
     public func save() throws {
+        if let loadError {
+            throw loadError
+        }
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         encoder.dateEncodingStrategy = .iso8601
         let data = try encoder.encode(chats)
-        try data.write(to: URL(fileURLWithPath: filePath))
+        try data.write(to: URL(fileURLWithPath: filePath), options: .atomic)
     }
 
     public var allChats: [String: ChatInfo] {

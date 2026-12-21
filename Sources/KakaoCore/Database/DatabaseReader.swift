@@ -39,7 +39,8 @@ public final class DatabaseReader: @unchecked Sendable {
 
                 do {
                     try exec("PRAGMA cipher_default_compatibility = \(compat)")
-                    try exec("PRAGMA KEY='\(key)'")
+                    let escapedKey = key.replacingOccurrences(of: "'", with: "''")
+                    try exec("PRAGMA KEY='\(escapedKey)'")
                     try exec("SELECT count(*) FROM sqlite_master")
                     return // success
                 } catch {
@@ -90,10 +91,13 @@ public final class DatabaseReader: @unchecked Sendable {
                    r.lastLogId, r.lastUpdatedAt, r.countOfNewMessage,
                    u.displayName, u.friendNickName, u.nickName,
                    r.displayMemberIds,
-                   m.content
+                   m.content,
+                   o.linkName
             FROM NTChatRoom r
             LEFT JOIN NTUser u ON r.directChatMemberUserId = u.userId AND u.linkId = 0
             LEFT JOIN NTChatMeta m ON r.chatId = m.chatId AND m.type = 3
+            LEFT JOIN NTOpenLink o ON r.linkId = o.linkId
+            WHERE r.chatId != -1
             ORDER BY r.lastUpdatedAt DESC
             LIMIT ?
             """
@@ -101,9 +105,10 @@ public final class DatabaseReader: @unchecked Sendable {
         return try query(sql, bind: [.int(limit)]) { row in
             let chatName = nonEmpty(row.string(2))
             let groupTitle = nonEmpty(row.string(11))
+            let openLinkName = nonEmpty(row.string(12))
             let directName = nonEmpty(row.string(7)) ?? nonEmpty(row.string(8)) ?? nonEmpty(row.string(9))
             let memberName = resolveDisplayMemberNames(row.blob(10), userNames: userNames)
-            let name = chatName ?? groupTitle ?? directName ?? memberName ?? "(unknown)"
+            let name = chatName ?? groupTitle ?? openLinkName ?? directName ?? memberName ?? "(unknown)"
 
             return Chat(
                 id: row.int64(0),
@@ -237,8 +242,12 @@ public final class DatabaseReader: @unchecked Sendable {
     }
 
     /// Get the maximum logId in the messages table (used by DatabaseWatcher).
+    /// Excludes sentinel values such as Int64.max that KakaoTalk temporarily assigns to unsent messages.
     public func maxLogId() throws -> Int64 {
-        let results = try query("SELECT MAX(logId) FROM NTChatMessage", bind: []) { row in
+        let results = try query(
+            "SELECT MAX(logId) FROM NTChatMessage WHERE logId > 0 AND logId < \(Int64.max)",
+            bind: []
+        ) { row in
             row.optionalInt64(0)
         }
         return results.first.flatMap { $0 } ?? 0
@@ -249,16 +258,17 @@ public final class DatabaseReader: @unchecked Sendable {
     public func messagesSince(logId: Int64, myUserId: Int64) throws -> [SyncMessage] {
         let sql = """
             SELECT m.logId, m.chatId,
-                   COALESCE(NULLIF(r.chatName, ''), NULLIF(cm.content, ''), NULLIF(u.displayName, ''), NULLIF(u.friendNickName, ''), NULLIF(u.nickName, '')) as chatName,
+                   COALESCE(NULLIF(r.chatName, ''), NULLIF(cm.content, ''), NULLIF(o.linkName, ''), NULLIF(u.displayName, ''), NULLIF(u.friendNickName, ''), NULLIF(u.nickName, '')) as chatName,
                    m.authorId,
                    COALESCE(NULLIF(u2.displayName, ''), NULLIF(u2.friendNickName, ''), NULLIF(u2.nickName, '')) as senderName,
                    m.message, m.type, m.sentAt
             FROM NTChatMessage m
             LEFT JOIN NTChatRoom r ON m.chatId = r.chatId
             LEFT JOIN NTChatMeta cm ON r.chatId = cm.chatId AND cm.type = 3
+            LEFT JOIN NTOpenLink o ON r.linkId = o.linkId
             LEFT JOIN NTUser u ON r.directChatMemberUserId = u.userId AND u.linkId = 0
             LEFT JOIN NTUser u2 ON m.authorId = u2.userId AND u2.linkId = 0
-            WHERE m.logId > ?
+            WHERE m.logId > ? AND m.logId < \(Int64.max)
             ORDER BY m.logId ASC
             LIMIT 100
             """

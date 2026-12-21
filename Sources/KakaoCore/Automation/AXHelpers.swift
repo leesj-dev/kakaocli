@@ -186,22 +186,52 @@ public enum AXHelpers {
         return nil
     }
 
+    public enum ChatRowLookup {
+        case found(AXUIElement)
+        case notFound
+        case ambiguous([String])
+    }
+
+    /// The chat name shown in a chat list row: the first AXStaticText in the cell.
+    /// KakaoTalk's AX id for the name shifts across builds ("_NS:18" → "_NS:40"),
+    /// so match by position instead.
+    public static func chatRowName(_ row: AXUIElement) -> String? {
+        for cell in children(row) where role(cell) == "AXCell" {
+            if let label = children(cell).first(where: { role($0) == "AXStaticText" }) {
+                return value(label)
+            }
+        }
+        return nil
+    }
+
+    /// Group chat rows show a member count label; 1:1 chats don't.
+    public static func isGroupChatRow(_ row: AXUIElement) -> Bool {
+        children(row).contains { cell in
+            role(cell) == "AXCell" && children(cell).contains { identifier($0) == "Count Label" }
+        }
+    }
+
+    /// Find the single AXRow in a chat list whose name label matches the given text.
+    /// See `ChatNameMatcher.pick` for how multiple matches are resolved.
+    public static func lookupChatRow(_ table: AXUIElement, chatName: String) -> ChatRowLookup {
+        let named = children(table).compactMap { row -> (row: AXUIElement, candidate: ChatNameMatcher.Candidate)? in
+            guard role(row) == "AXRow", let name = chatRowName(row) else { return nil }
+            return (row, ChatNameMatcher.Candidate(name: name, isGroup: isGroupChatRow(row)))
+        }
+        switch ChatNameMatcher.pick(chatName, from: named.map(\.candidate)) {
+        case .found(let index): return .found(named[index].row)
+        case .notFound: return .notFound
+        case .ambiguous(let names): return .ambiguous(names)
+        }
+    }
+
     /// Find the AXRow in a chat list whose name label matches the given text.
-    /// KakaoTalk chat list: AXTable > AXRow > AXCell > AXStaticText(id="_NS:18")
     public static func findChatRow(_ table: AXUIElement, chatName: String, exact: Bool = false) -> AXUIElement? {
-        for row in children(table) {
-            guard role(row) == "AXRow" else { continue }
-            for cell in children(row) {
-                guard role(cell) == "AXCell" else { continue }
-                for child in children(cell) {
-                    if role(child) == "AXStaticText" && identifier(child) == "_NS:18" {
-                        let name = value(child) ?? ""
-                        let matches = exact ? name == chatName : name.localizedCaseInsensitiveContains(chatName)
-                        if matches {
-                            return row
-                        }
-                    }
-                }
+        for row in children(table) where role(row) == "AXRow" {
+            guard let name = chatRowName(row) else { continue }
+            let matches = exact ? name == chatName : name.localizedCaseInsensitiveContains(chatName)
+            if matches {
+                return row
             }
         }
         return nil
