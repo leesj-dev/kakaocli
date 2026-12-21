@@ -88,17 +88,22 @@ public final class DatabaseReader: @unchecked Sendable {
         let sql = """
             SELECT r.chatId, r.type, r.chatName, r.activeMembersCount,
                    r.lastLogId, r.lastUpdatedAt, r.countOfNewMessage,
-                   u.displayName, u.friendNickName, u.nickName
+                   u.displayName, u.friendNickName, u.nickName,
+                   r.displayMemberIds,
+                   m.content
             FROM NTChatRoom r
             LEFT JOIN NTUser u ON r.directChatMemberUserId = u.userId AND u.linkId = 0
+            LEFT JOIN NTChatMeta m ON r.chatId = m.chatId AND m.type = 3
             ORDER BY r.lastUpdatedAt DESC
             LIMIT ?
             """
+        let userNames = loadUserNames()
         return try query(sql, bind: [.int(limit)]) { row in
-            // For direct chats, use the friend's name; for groups, use chatName
-            let chatName = row.string(2)
-            let displayName = row.string(7) ?? row.string(8) ?? row.string(9)
-            let name = chatName ?? displayName ?? "(unknown)"
+            let chatName = nonEmpty(row.string(2))
+            let groupTitle = nonEmpty(row.string(11))
+            let directName = nonEmpty(row.string(7)) ?? nonEmpty(row.string(8)) ?? nonEmpty(row.string(9))
+            let memberName = resolveDisplayMemberNames(row.blob(10), userNames: userNames)
+            let name = chatName ?? groupTitle ?? directName ?? memberName ?? "(unknown)"
 
             return Chat(
                 id: row.int64(0),
@@ -110,6 +115,46 @@ public final class DatabaseReader: @unchecked Sendable {
                 unreadCount: row.int(6)
             )
         }
+    }
+
+    private func nonEmpty(_ s: String?) -> String? {
+        guard let s = s?.trimmingCharacters(in: .whitespacesAndNewlines), !s.isEmpty else {
+            return nil
+        }
+        return s
+    }
+
+    private func loadUserNames() -> [Int64: String] {
+        let sql = "SELECT userId, displayName, friendNickName, nickName FROM NTUser WHERE linkId = 0"
+        var map: [Int64: String] = [:]
+        _ = try? query(sql, bind: []) { row -> Void in
+            let uid = row.int64(0)
+            if let name = nonEmpty(row.string(1)) ?? nonEmpty(row.string(2)) ?? nonEmpty(row.string(3)) {
+                map[uid] = name
+            }
+        }
+        return map
+    }
+
+    private func resolveDisplayMemberNames(_ blob: Data?, userNames: [Int64: String]) -> String? {
+        guard let blob, !blob.isEmpty,
+              let plist = try? PropertyListSerialization.propertyList(from: blob, options: [], format: nil),
+              let arr = plist as? [Any] else {
+            return nil
+        }
+        var names: [String] = []
+        for item in arr {
+            let uid: Int64?
+            if let n = item as? NSNumber {
+                uid = n.int64Value
+            } else {
+                uid = nil
+            }
+            if let uid, let name = userNames[uid], !name.isEmpty {
+                names.append(name)
+            }
+        }
+        return names.isEmpty ? nil : names.joined(separator: ", ")
     }
 
     /// Get messages for a chat, optionally filtered by time.
@@ -204,12 +249,13 @@ public final class DatabaseReader: @unchecked Sendable {
     public func messagesSince(logId: Int64, myUserId: Int64) throws -> [SyncMessage] {
         let sql = """
             SELECT m.logId, m.chatId,
-                   COALESCE(r.chatName, u.displayName, u.friendNickName, u.nickName) as chatName,
+                   COALESCE(NULLIF(r.chatName, ''), NULLIF(cm.content, ''), NULLIF(u.displayName, ''), NULLIF(u.friendNickName, ''), NULLIF(u.nickName, '')) as chatName,
                    m.authorId,
-                   COALESCE(u2.displayName, u2.friendNickName, u2.nickName) as senderName,
+                   COALESCE(NULLIF(u2.displayName, ''), NULLIF(u2.friendNickName, ''), NULLIF(u2.nickName, '')) as senderName,
                    m.message, m.type, m.sentAt
             FROM NTChatMessage m
             LEFT JOIN NTChatRoom r ON m.chatId = r.chatId
+            LEFT JOIN NTChatMeta cm ON r.chatId = cm.chatId AND cm.type = 3
             LEFT JOIN NTUser u ON r.directChatMemberUserId = u.userId AND u.linkId = 0
             LEFT JOIN NTUser u2 ON m.authorId = u2.userId AND u2.linkId = 0
             WHERE m.logId > ?
@@ -339,6 +385,14 @@ public final class DatabaseReader: @unchecked Sendable {
         func string(_ col: Int32) -> String? {
             guard let ptr = sqlite3_column_text(stmt, col) else { return nil }
             return String(cString: ptr)
+        }
+
+        func blob(_ col: Int32) -> Data? {
+            guard sqlite3_column_type(stmt, col) == SQLITE_BLOB,
+                  let ptr = sqlite3_column_blob(stmt, col) else { return nil }
+            let count = Int(sqlite3_column_bytes(stmt, col))
+            guard count > 0 else { return nil }
+            return Data(bytes: ptr, count: count)
         }
 
         func bool(_ col: Int32) -> Bool {

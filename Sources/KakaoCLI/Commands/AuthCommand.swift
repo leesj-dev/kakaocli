@@ -72,7 +72,9 @@ struct AuthCommand: ParsableCommand {
             if let dbPath = candidates.first(where: { FileManager.default.fileExists(atPath: $0) }) {
                 print("Database found: \(dbPath)")
                 let secureKey = KeyDerivation.secureKey(userId: uid, uuid: deviceUUID)
-                try verifyDatabase(path: dbPath, key: secureKey)
+                if try verifyDatabase(path: dbPath, key: secureKey) {
+                    DeviceInfo.saveCachedUserId(uid)
+                }
                 return
             } else if verbose {
                 print("Derived DB name does not match any file")
@@ -95,6 +97,7 @@ struct AuthCommand: ParsableCommand {
                     let reader = DatabaseReader(databasePath: discoveredDb)
                     if reader.tryOpen(key: candidateKey) {
                         print("  userId=\(candidate): OK")
+                        DeviceInfo.saveCachedUserId(candidate)
                         let tables = try reader.schema()
                         print("\nDatabase opened successfully with userId=\(candidate)!")
                         print("Tables found: \(tables.count)")
@@ -135,7 +138,8 @@ struct AuthCommand: ParsableCommand {
         throw ExitCode.failure
     }
 
-    private func verifyDatabase(path: String, key: String) throws {
+    @discardableResult
+    private func verifyDatabase(path: String, key: String) throws -> Bool {
         let reader = DatabaseReader(databasePath: path)
         do {
             try reader.open(key: key)
@@ -145,10 +149,12 @@ struct AuthCommand: ParsableCommand {
             for table in tables {
                 print("  - \(table.name)")
             }
+            return true
         } catch {
             print("\nFailed to open database: \(error)")
             print("This may mean the key is wrong or SQLCipher is needed.")
             print("Install SQLCipher: brew install sqlcipher")
+            return false
         }
     }
 }

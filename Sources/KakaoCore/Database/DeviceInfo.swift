@@ -49,14 +49,39 @@ public enum DeviceInfo {
         return "\(prefDir)/com.kakao.KakaoTalkMac.plist"
     }
 
-    /// Extract user ID from the KakaoTalk preferences plist.
+    /// Path to cached user ID file (`~/.kakaocli/user_id`).
+    public static var cachedUserIdPath: String {
+        let home = FileManager.default.homeDirectoryForCurrentUser.path
+        return "\(home)/.kakaocli/user_id"
+    }
+
+    /// Save a verified user ID to `~/.kakaocli/user_id` so subsequent commands skip auto-detection.
+    public static func saveCachedUserId(_ id: Int) {
+        let fm = FileManager.default
+        let dir = (cachedUserIdPath as NSString).deletingLastPathComponent
+        try? fm.createDirectory(atPath: dir, withIntermediateDirectories: true)
+        try? "\(id)\n".write(toFile: cachedUserIdPath, atomically: true, encoding: .utf8)
+    }
+
+    /// Extract user ID from environment, cache, or the KakaoTalk preferences plist.
     ///
     /// Tries multiple strategies in order:
+    /// 0. `KAKAO_USER_ID` environment variable or `~/.kakaocli/user_id` cache
     /// 1. FSChatWindowTransparency common suffix (legacy)
     /// 2. Direct key lookup (userId, user_id, etc.)
     /// 3. Recover userId by reversing SHA-512 hash from plist revision keys
     /// 4. FSChatWindowFrame_ common suffix
     public static func userId() throws -> Int {
+        // Strategy 0: Explicit env var or cached user ID
+        if let env = ProcessInfo.processInfo.environment["KAKAO_USER_ID"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+           let id = Int(env), id > 0 {
+            return id
+        }
+        if let cached = try? String(contentsOfFile: cachedUserIdPath, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines),
+           let id = Int(cached), id > 0 {
+            return id
+        }
+
         let plistPaths = [containerPreferencesPath, preferencesPath]
         for plistPath in plistPaths {
             guard FileManager.default.fileExists(atPath: plistPath) else { continue }
