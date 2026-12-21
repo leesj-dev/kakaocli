@@ -13,55 +13,24 @@
 
 ---
 
-**[English](#overview)** | **[한국어](#개요)** | **[Changes from upstream](#changes-from-upstream)**
+**[English](#overview)** | **[한국어](#개요)**
 
 ---
 
 ## Changes from upstream
 
-This fork tracks [`silver-flight-group/kakaocli`](https://github.com/silver-flight-group/kakaocli) (`v0.6.0` / `8b6ffcf`) with the following fixes and improvements:
+Base: [`silver-flight-group/kakaocli`](https://github.com/silver-flight-group/kakaocli) `v0.6.0` (`8b6ffcf`)
 
-### Database & Sync
-- **Filter `Int64.max` placeholder `logId`** (cf. upstream PR #17): excludes KakaoTalk Mac's temporary unsent-message `logId` in both `DatabaseReader` (`maxLogId`, `messagesSince`) and `DatabaseWatcher` so the sync cursor does not wedge permanently.
-- **Keep SQLCipher connection open in `DatabaseWatcher`** (cf. upstream PR #31): reuses the opened `DatabaseReader` across polls and reconnects on error instead of reopening and re-deriving the key every poll.
-- **Escape single quotes in `PRAGMA KEY`** (cf. upstream PR #31).
-- **Cache discovered `user_id` and support `KAKAO_USER_ID` env override**: saves verified IDs to `~/.kakaocli/user_id` so subsequent runs skip auto-detection/SHA-512 brute-force.
-- **Improved chat display name resolution** (cf. upstream PR #25): resolves names in order `NTChatRoom.chatName` → `NTChatMeta.content` (`type = 3`) → `NTOpenLink.linkName` → direct partner name → `displayMemberIds` member list, and excludes sentinel `chatId = -1`.
-
-### UI Automation & Credentials
-- **Drop hardcoded `_NS:18` chat-name identifier** (cf. upstream PR #31): reads the first `AXStaticText` in each chat row (`AXHelpers` and `ChatHarvester`).
-- **Safe chat matching with `ChatNameMatcher`** (cf. upstream PR #31): prefers exact match, disambiguates a single 1:1 chat when multiple rows match a substring, and fails with `ambiguousChat` instead of sending to the first match.
-- **Bound Main Window AX searches for KakaoTalk 26.x** (cf. upstream PR #12): adds `maxDepth` limits in `AppLifecycle` / `KakaoAutomator` and checks both `AXButton` and `AXCheckBox` for the `chatrooms` tab.
-- **Harden Keychain credential handling** (cf. upstream PR #31): writes via `security -i` on stdin (avoiding password exposure in `ps`), reads with `-g` and decodes `0x<hex>` values for non-ASCII passwords, and rejects newlines.
-- **Fix `ioreg` pipe-buffer deadlock** (cf. upstream PR #18): drains stdout before `waitUntilExit()` in `DeviceInfo.platformUUID()`.
-- **Resolve app path by bundle ID** (cf. upstream PR #27): supports localized installs (e.g. `카카오톡.app`) in `AppLifecycle` and `status`.
-
-### Metadata & Tests
-- **Fix `MetadataStore` ISO-8601 decoding and protect corrupt files** (cf. upstream PRs #25/#29): decodes saved ISO-8601 dates, writes atomically, adds an injectable `path` initializer, and refuses to overwrite an existing file after a load error.
-- **Unit tests**: added tests for `ChatNameMatcher`, `CredentialStore`, and `MetadataStore`.
-
-### upstream 대비 변경 사항
-
-이 포크는 [`silver-flight-group/kakaocli`](https://github.com/silver-flight-group/kakaocli) (`v0.6.0` / `8b6ffcf`) 기준으로 다음 사항을 수정·개선했습니다.
-
-- **동기화·DB**:
-  - `logId = Int64.max` 임시 placeholder 필터링 (PR #17 계열) — `DatabaseReader`/`DatabaseWatcher` 2중 방어로 커서 오염·동기화 중단 방지
-  - `DatabaseWatcher` SQLCipher 연결 유지 및 에러 시 재연결 (PR #31 계열) — 매 폴링마다 DB 재오픈/키 유도 제거
-  - `PRAGMA KEY` 작은따옴표 이스케이프 (PR #31 계열)
-  - `user_id` 캐싱(`~/.kakaocli/user_id`) 및 `KAKAO_USER_ID` 환경변수 지원
-  - 그룹/오픈채팅 이름 해석 개선 (PR #25 계열): `NTChatRoom.chatName` → `NTChatMeta(type=3)` → `NTOpenLink.linkName` → 1:1 상대 이름 → `displayMemberIds` 멤버명 순, `chatId = -1` 제외
-- **UI 자동화·자격 증명**:
-  - `_NS:18` 하드코딩 제거 → 셀 내 첫 `AXStaticText` 조회 (PR #31 계열)
-  - `ChatNameMatcher` 도입으로 모호한 부분 일치 발송 거부(`ambiguousChat`) 및 1:1 우선 선택 (PR #31 계열)
-  - KakaoTalk 26.x AX 탐색 깊이 제한(`maxDepth`) 및 `chatrooms` 탭 `AXButton`/`AXCheckBox` 양쪽 대응 (PR #12 계열)
-  - Keychain `security -i` stdin 쓰기(`ps` 노출 방지) 및 `-g` 비ASCII(`0x<hex>`) 디코딩 (PR #31 계열)
-  - `ioreg` stdout 파이프 데드락 수정 (PR #18 계열)
-  - bundle id 기반 앱 경로 해석으로 한글 앱명(`카카오톡.app`) 대응 (PR #27 계열)
-- **메타데이터·테스트**:
-  - `MetadataStore` ISO-8601 디코딩 수정, atomic 저장, 로드 실패 시 기존 파일 덮어쓰기 방지 (PR #25/#29 계열)
-  - `ChatNameMatcher`, `CredentialStore`, `MetadataStore` 유닛 테스트 추가
-
----
+| Upstream PR | 변경 사항 |
+|---|---|
+| [#17](https://github.com/silver-flight-group/kakaocli/pull/17) | `logId = Int64.max` 임시 placeholder 필터링 (`DatabaseReader`, `DatabaseWatcher` 2중 방어) |
+| [#31](https://github.com/silver-flight-group/kakaocli/pull/31) | `DatabaseWatcher` SQLCipher 연결 유지(에러 시 재연결), `PRAGMA KEY` 작은따옴표 이스케이프, `_NS:18` 제거(첫 `AXStaticText`), `ChatNameMatcher`(모호한 이름 발송 거부/`ambiguousChat`), Keychain `security -i` stdin 쓰기 및 `-g` 비ASCII(`0x<hex>`) 디코딩 |
+| [#25](https://github.com/silver-flight-group/kakaocli/pull/25) | `NTOpenLink.linkName` 조인 및 `chatId = -1` 제외, `MetadataStore` ISO-8601 디코딩 수정 및 테스트용 `path` 주입 |
+| [#29](https://github.com/silver-flight-group/kakaocli/pull/29) | `MetadataStore` atomic 저장 및 로드 실패 시 기존 파일 덮어쓰기 방지 |
+| [#12](https://github.com/silver-flight-group/kakaocli/pull/12) | KakaoTalk 26.x AX 탐색 깊이 제한(`maxDepth`) 및 `chatrooms` 탭 `AXButton`/`AXCheckBox` 양쪽 대응 |
+| [#18](https://github.com/silver-flight-group/kakaocli/pull/18) | `DeviceInfo.platformUUID()` `ioreg` stdout 파이프 데드락 수정 |
+| [#27](https://github.com/silver-flight-group/kakaocli/pull/27) | bundle ID 기반 앱 경로 해석(한글 설치 `카카오톡.app` 대응) |
+| fork 자체 | `user_id` 캐싱(`~/.kakaocli/user_id`) 및 `KAKAO_USER_ID` 환경변수 지원, `NTChatMeta(type=3)` / `displayMemberIds` 그룹 채팅명 해석 |
 
 ---
 
