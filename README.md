@@ -24,13 +24,15 @@ Base: [`silver-flight-group/kakaocli`](https://github.com/silver-flight-group/ka
 | Upstream PR | 변경 사항 |
 |---|---|
 | [#17](https://github.com/silver-flight-group/kakaocli/pull/17) | `logId = Int64.max` 임시 placeholder 필터링 (`DatabaseReader`, `DatabaseWatcher` 2중 방어) |
-| [#31](https://github.com/silver-flight-group/kakaocli/pull/31) | `DatabaseWatcher` SQLCipher 연결 유지(에러 시 재연결), `PRAGMA KEY` 작은따옴표 이스케이프, `_NS:18` 제거(첫 `AXStaticText`), `ChatNameMatcher`(모호한 이름 발송 거부/`ambiguousChat`), Keychain `security -i` stdin 쓰기 및 `-g` 비ASCII(`0x<hex>`) 디코딩 |
-| [#25](https://github.com/silver-flight-group/kakaocli/pull/25) | `NTOpenLink.linkName` 조인 및 `chatId = -1` 제외, `MetadataStore` ISO-8601 디코딩 수정 및 테스트용 `path` 주입 |
-| [#29](https://github.com/silver-flight-group/kakaocli/pull/29) | `MetadataStore` atomic 저장 및 로드 실패 시 기존 파일 덮어쓰기 방지 |
-| [#12](https://github.com/silver-flight-group/kakaocli/pull/12) | KakaoTalk 26.x AX 탐색 깊이 제한(`maxDepth`) 및 `chatrooms` 탭 `AXButton`/`AXCheckBox` 양쪽 대응 |
+| [#31](https://github.com/silver-flight-group/kakaocli/pull/31) | `DatabaseWatcher` SQLCipher 연결 유지(에러나 DB 파일 교체 시 재연결), 웹훅 실패분 재전송, `query`의 NULL/BLOB 구분 출력, `PRAGMA KEY` 작은따옴표 이스케이프, `_NS:18` 제거(첫 `AXStaticText`), `ChatNameMatcher`(모호한 이름 발송 거부/`ambiguousChat`), Keychain `security -i` stdin 쓰기 및 `-g` 비ASCII(`0x<hex>`) 디코딩 |
+| [#25](https://github.com/silver-flight-group/kakaocli/pull/25) | `NTOpenLink.linkName` 조인 및 `chatId = -1` 제외, `MetadataStore` ISO-8601 디코딩 수정 및 테스트용 `path` 주입, `harvest`에서 화면 행과 DB 채팅방을 순서가 아닌 이름과 미리보기로 매칭 |
+| [#29](https://github.com/silver-flight-group/kakaocli/pull/29) | `MetadataStore` atomic 저장 및 로드 실패 시 기존 파일 덮어쓰기 방지, `send`가 열린 창의 제목과 포커스를 검증하고 카카오톡 프로세스에만 키를 전달 |
+| [#12](https://github.com/silver-flight-group/kakaocli/pull/12) | KakaoTalk 26.x AX 탐색 깊이 제한(`maxDepth`), 로그인 판별 시 채팅 목록 우선 확인 및 `chatrooms` 탭 `AXButton`/`AXCheckBox` 양쪽 대응 |
 | [#18](https://github.com/silver-flight-group/kakaocli/pull/18) | `DeviceInfo.platformUUID()` `ioreg` stdout 파이프 데드락 수정 |
 | [#27](https://github.com/silver-flight-group/kakaocli/pull/27) | bundle ID 기반 앱 경로 해석(한글 설치 `카카오톡.app` 대응) |
-| fork 자체 | `user_id` 캐싱(`~/.kakaocli/user_id`) 및 `KAKAO_USER_ID` 환경변수 지원, `NTChatMeta(type=3)` / `displayMemberIds` 그룹 채팅명 해석 |
+| [#24](https://github.com/silver-flight-group/kakaocli/pull/24) | 계정이 여러 개인 Mac에서 가장 최근에 쓰인 DB부터 열어 보고 선택 |
+| [#20](https://github.com/silver-flight-group/kakaocli/pull/20) | 사용자 ID SHA-512 복원 병렬화 |
+| fork 자체 | `user_id` 캐싱(`~/.kakaocli/user_id`) 및 `KAKAO_USER_ID` 환경변수 지원, `NTChatMeta(type=3)` / `displayMemberIds` 그룹 채팅명 해석, 오픈채팅 발신자 이름, 늦게 저장되거나 바뀐 메시지를 다시 읽는 `sync`, `sync --since-log-id` 일괄 출력, 전송 완료 확인 |
 
 ---
 
@@ -113,6 +115,8 @@ kakaocli auth
 kakaocli chats --limit 10
 ```
 
+After switching KakaoTalk accounts, run `kakaocli auth --refresh`.
+
 If `auth` succeeds, you're all set. All read commands work immediately — no KakaoTalk login or window required.
 
 `auth`가 성공하면 준비 완료입니다. 모든 읽기 명령은 카카오톡 창 없이도 바로 작동합니다.
@@ -151,7 +155,7 @@ kakaocli query "SELECT COUNT(*) FROM NTChatMessage"
 | `kakaocli status` | Check KakaoTalk installation and permissions |
 | `kakaocli auth` | Verify database decryption |
 | `kakaocli chats` | List chats sorted by last activity |
-| `kakaocli messages --chat "name"` | Show messages from a chat (substring match) |
+| `kakaocli messages --chat "name"` | Show messages from a chat (full name, or a part only one chat matches) |
 | `kakaocli search "keyword"` | Full-text search across all messages |
 | `kakaocli schema` | Dump raw database schema |
 | `kakaocli query "SQL"` | Run read-only SQL against the decrypted database |
@@ -168,13 +172,20 @@ kakaocli send --me _ "message"         # Send to self-chat (나와의 채팅)
 kakaocli send --dry-run "name" "msg"   # Preview without sending
 ```
 
+`send` accepts a full chat name, or a part of a name that only one chat matches, and refuses when it is ambiguous. It types only after checking that the window that opened has that chat's title, and reports an error if KakaoTalk does not accept the message. Chats inside a folder, or hidden by the chat list's filter, cannot be opened. With a long chat list, reading the names takes a while.
+
 ### Sync / 동기화
 
 ```bash
 kakaocli sync --follow                              # NDJSON stream of new messages
 kakaocli sync --follow --interval 1                  # Poll every 1 second
 kakaocli sync --follow --webhook http://localhost:8080/kakao  # POST to webhook
+kakaocli sync --since-log-id 0                       # Print every stored message, then exit
 ```
+
+`log_id` order is not arrival order: after a reconnect, KakaoTalk can store a chat's newest message before the older ones. `sync --follow` therefore re-reads the last 7 days every minute (`--rescan-hours`, `--rescan-interval`) and emits messages that arrived late or changed. Treat `log_id` as the key, because a changed message is emitted again. A deleted message keeps its text and has 16384 added to `message_type`.
+
+Webhook batches that fail are retried in order. `sync` exits with an error when the database stays unreadable or the account changes, so run it under a supervisor that restarts it.
 
 See [AGENTS.md](AGENTS.md) for AI agent integration instructions.
 
@@ -262,7 +273,7 @@ kakaocli sync --follow --webhook http://localhost:8080/kakao
 Each new message is delivered as a JSON object:
 
 ```json
-{"chatId": 123, "logId": 456, "author": "김지수", "message": "안녕!", "sentAt": "2026-02-20T09:15:00Z"}
+{"type": "message", "log_id": 456, "chat_id": 123, "chat_name": "김지수", "sender_id": 789, "sender": "김지수", "text": "안녕!", "message_type": 1, "timestamp": "2026-02-20T09:15:00Z", "is_from_me": false}
 ```
 
 ### OpenClaw

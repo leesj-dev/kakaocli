@@ -33,18 +33,20 @@ struct InspectCommand: ParsableCommand {
                 print("Could not find main window")
                 throw ExitCode.failure
             }
-            if let chatroomsTab = AXHelpers.findFirst(mainWindow, role: "AXCheckBox", identifier: "chatrooms") {
-                _ = AXHelpers.performAction(chatroomsTab, kAXPressAction as String)
-                Thread.sleep(forTimeInterval: 0.3)
-            }
+            _ = AXHelpers.selectChatsTab(mainWindow)
             if let table = AXHelpers.chatListTable(mainWindow) {
-                if let row = AXHelpers.findChatRow(table, chatName: chatName) {
+                switch AXHelpers.lookupChatRow(table, chatName: chatName) {
+                case .found(let row):
                     print("Found chat: \(chatName), double-clicking to open...")
+                    if let area = AXHelpers.chatListScrollArea(mainWindow) {
+                        _ = AXHelpers.scrollRowToVisible(row, in: area)
+                    }
                     AXHelpers.doubleClickElement(row)
                     Thread.sleep(forTimeInterval: 1.0)
-                } else {
-                    print("Chat '\(chatName)' not found in chat list")
-                    throw ExitCode.failure
+                case .notFound:
+                    throw AutomationError.chatNotFound(chatName)
+                case .ambiguous(let names):
+                    throw AutomationError.ambiguousChat(chatName, names)
                 }
             }
             // Re-fetch windows after opening chat

@@ -154,8 +154,11 @@ POSTs batches of new messages as JSON arrays to the webhook URL.
 
 ### Options
 - `--interval <seconds>` — Poll frequency (default: 2s)
-- `--since-log-id <id>` — Start from a specific point instead of latest
-- `--webhook <url>` — POST new messages to this URL
+- `--since-log-id <id>` — Start from a specific point instead of latest. Without `--follow`, print those messages and exit
+- `--rescan-interval <seconds>` / `--rescan-hours <hours>` — How often and how far back to re-read recent messages (default: 60s, 168h)
+- `--webhook <url>` — POST new messages to this URL; failed batches are retried in order
+
+Use `log_id` as the key. Messages can arrive out of `log_id` order, and a message is emitted again when it changes (a deleted one has 16384 added to `message_type`). `sync --follow` exits non-zero when the database stays unreadable, so restart it.
 
 ### One-Shot Status
 ```bash
@@ -231,7 +234,7 @@ Returns JSON array with per-chat results:
 | `Keychain error` | Run `kakaocli login --clear` then re-store credentials |
 | `No login window found` | KakaoTalk window may be hidden — run `kakaocli login --status` to check |
 | `Login did not succeed` | Verify credentials: `kakaocli login --email ... --password ...` |
-| `Chat not found` | Use exact substring match — run `kakaocli chats` to see available names |
+| `Chat not found` | Run `kakaocli chats` to see available names. Chats inside a folder or hidden by the list filter cannot be opened |
 | `No open windows` | KakaoTalk may need manual interaction first time — open it once manually |
 | Login works but send fails | Window may need time to load — retry after 2-3 seconds |
 

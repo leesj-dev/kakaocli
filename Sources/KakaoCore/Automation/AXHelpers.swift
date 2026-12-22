@@ -192,13 +192,64 @@ public enum AXHelpers {
         case ambiguous([String])
     }
 
+    /// The rows of a chat list, whether visible or not.
+    ///
+    /// Every AX call is a round trip of a few milliseconds and the list can hold a thousand rows,
+    /// so read as little per row as possible.
+    static func chatRows(_ table: AXUIElement) -> [AXUIElement] {
+        var value: AnyObject?
+        if AXUIElementCopyAttributeValue(table, kAXRowsAttribute as CFString, &value) == .success,
+           let rows = value as? [AXUIElement] {
+            return rows
+        }
+        return children(table).filter { role($0) == "AXRow" }
+    }
+
+    /// Read several string attributes in one round trip. Missing ones come back nil.
+    static func attributes(_ element: AXUIElement, _ names: [String]) -> [String?] {
+        var values: CFArray?
+        guard AXUIElementCopyMultipleAttributeValues(element, names as CFArray, [], &values) == .success,
+              let values = values as? [AnyObject], values.count == names.count else {
+            return names.map { _ in nil }
+        }
+        return values.map { $0 as? String }
+    }
+
+    enum ChatRowLabel: Equatable {
+        case name(String)
+        /// The row has a name label, but its text could not be read.
+        case unreadable
+        /// The row has no label at all, so it is not a chat.
+        case none
+    }
+
     /// The chat name shown in a chat list row: the first AXStaticText in the cell.
     /// KakaoTalk's AX id for the name shifts across builds ("_NS:18" → "_NS:40"),
     /// so match by position instead.
+    static func chatRowLabel(_ row: AXUIElement) -> ChatRowLabel {
+        for cell in children(row) {
+            for child in children(cell) {
+                let values = attributes(child, [kAXRoleAttribute, kAXValueAttribute])
+                guard values[0] == "AXStaticText" else { continue }
+                guard let name = values[1], !name.isEmpty else { return .unreadable }
+                return .name(name)
+            }
+        }
+        return .none
+    }
+
     public static func chatRowName(_ row: AXUIElement) -> String? {
+        guard case .name(let name) = chatRowLabel(row) else { return nil }
+        return name
+    }
+
+    /// The last-message preview shown in a chat list row (an AXTextArea inside an AXScrollArea).
+    static func chatRowPreview(_ row: AXUIElement) -> String? {
         for cell in children(row) where role(cell) == "AXCell" {
-            if let label = children(cell).first(where: { role($0) == "AXStaticText" }) {
-                return value(label)
+            for area in children(cell) where role(area) == "AXScrollArea" {
+                if let text = children(area).first(where: { role($0) == "AXTextArea" }).flatMap(value), !text.isEmpty {
+                    return text
+                }
             }
         }
         return nil
@@ -206,54 +257,35 @@ public enum AXHelpers {
 
     /// Group chat rows show a member count label; 1:1 chats don't.
     public static func isGroupChatRow(_ row: AXUIElement) -> Bool {
-        children(row).contains { cell in
-            role(cell) == "AXCell" && children(cell).contains { identifier($0) == "Count Label" }
-        }
+        children(row).contains { cell in children(cell).contains { identifier($0) == "Count Label" } }
     }
 
     /// Find the single AXRow in a chat list whose name label matches the given text.
     /// See `ChatNameMatcher.pick` for how multiple matches are resolved.
     public static func lookupChatRow(_ table: AXUIElement, chatName: String) -> ChatRowLookup {
-        let named = children(table).compactMap { row -> (row: AXUIElement, candidate: ChatNameMatcher.Candidate)? in
-            guard role(row) == "AXRow", let name = chatRowName(row) else { return nil }
-            return (row, ChatNameMatcher.Candidate(name: name, isGroup: isGroupChatRow(row)))
-        }
-        switch ChatNameMatcher.pick(chatName, from: named.map(\.candidate)) {
+        let named = chatRows(table).compactMap { row in chatRowName(row).map { (row: row, name: $0) } }
+        switch ChatNameMatcher.pick(chatName, from: named.map(\.name), isGroup: { isGroupChatRow(named[$0].row) }) {
         case .found(let index): return .found(named[index].row)
         case .notFound: return .notFound
         case .ambiguous(let names): return .ambiguous(names)
         }
     }
 
-    /// Find the AXRow in a chat list whose name label matches the given text.
-    public static func findChatRow(_ table: AXUIElement, chatName: String, exact: Bool = false) -> AXUIElement? {
-        for row in children(table) where role(row) == "AXRow" {
-            guard let name = chatRowName(row) else { continue }
-            let matches = exact ? name == chatName : name.localizedCaseInsensitiveContains(chatName)
-            if matches {
-                return row
-            }
+    /// The self-chat row carries a "badge me" image; its name is not a reliable marker.
+    public static func isSelfChatRow(_ row: AXUIElement) -> Bool {
+        children(row).contains { cell in
+            children(cell).contains { (description($0) ?? "").contains("badge me") }
         }
-        return nil
     }
 
-    /// Find the self-chat row (identified by "badge me" image in the cell).
-    public static func findSelfChatRow(_ table: AXUIElement) -> AXUIElement? {
-        for row in children(table) {
-            guard role(row) == "AXRow" else { continue }
-            for cell in children(row) {
-                guard role(cell) == "AXCell" else { continue }
-                for child in children(cell) {
-                    if role(child) == "AXImage" {
-                        let desc = description(child) ?? ""
-                        if desc.contains("badge me") {
-                            return row
-                        }
-                    }
-                }
-            }
-        }
-        return nil
+    /// Switch the main window to the chat list. The tab is an AXButton on KakaoTalk 26.x and an
+    /// AXCheckBox on older builds. Depth is bounded because walking the whole chat list is slow.
+    public static func selectChatsTab(_ mainWindow: AXUIElement) -> Bool {
+        guard let tab = findFirst(mainWindow, role: "AXButton", identifier: "chatrooms", maxDepth: 3)
+                ?? findFirst(mainWindow, role: "AXCheckBox", identifier: "chatrooms", maxDepth: 3),
+              performAction(tab, kAXPressAction as String) else { return false }
+        Thread.sleep(forTimeInterval: 0.3)
+        return true
     }
 
     /// Scroll a table row into the visible area of its parent scroll area.

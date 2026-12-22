@@ -8,158 +8,158 @@ public final class KakaoAutomator {
 
     public init() {}
 
-    /// Send a message to a chat by navigating the UI.
-    public func sendMessage(to chatName: String, message: String, selfChat: Bool = false) throws {
-        // 1. Ensure KakaoTalk is running and logged in
+    /// Send a message to the one chat `chatName` refers to; see `ChatNameMatcher` for the rules.
+    /// Returns the full name of the chat that received it.
+    @discardableResult
+    public func sendMessage(to chatName: String, message: String, selfChat: Bool = false) throws -> String {
+        try SendWorkflow(ui: KakaoSendUI()).send(to: chatName, message: message, selfChat: selfChat)
+    }
+}
+
+/// Drives the real KakaoTalk window. Keys are posted to KakaoTalk's process only, never globally.
+final class KakaoSendUI: SendUI {
+    private var app: AXUIElement?
+
+    func prepare() throws {
         let stateBefore = AppLifecycle.detectState()
         try AppLifecycle.ensureReady(credentials: CredentialStore())
-        if stateBefore != .loggedIn {
-            Thread.sleep(forTimeInterval: 2.0)
-        }
+        if stateBefore != .loggedIn { wait(2.0) }
+        try AXHelpers.activateApp(bundleId: KakaoAutomator.bundleId)
+        app = try AXHelpers.appElement(bundleId: KakaoAutomator.bundleId)
+    }
 
-        // 2. Activate KakaoTalk and get windows
-        try AXHelpers.activateApp(bundleId: Self.bundleId)
-        let app = try AXHelpers.appElement(bundleId: Self.bundleId)
-
-        let windows = AXHelpers.windows(app)
-        guard let mainWindow = windows.first(where: { AXHelpers.identifier($0) == "Main Window" }) else {
-            throw AutomationError.noWindows
+    func windows() -> [SendWindow<AXUIElement>] {
+        guard let app else { return [] }
+        return AXHelpers.windows(app).map {
+            SendWindow(element: $0, identifier: AXHelpers.identifier($0),
+                       title: AXHelpers.title($0), isWindow: AXHelpers.role($0) == "AXWindow")
         }
+    }
 
-        // 3. Close any existing chat windows to avoid sending to the wrong one
-        for w in windows where AXHelpers.identifier(w) != "Main Window" {
-            _ = AXHelpers.closeWindow(w)
-        }
-        if windows.count > 1 {
-            Thread.sleep(forTimeInterval: 0.3)
-        }
+    func sameElement(_ lhs: AXUIElement, _ rhs: AXUIElement) -> Bool { CFEqual(lhs, rhs) }
+    func closeWindow(_ window: AXUIElement) -> Bool { AXHelpers.closeWindow(window) }
+    func wait(_ interval: TimeInterval) { Thread.sleep(forTimeInterval: interval) }
 
-        // 4. Ensure we're on the Chats tab (bounded depth to avoid AX tree storms on 26.x)
-        let chatroomsTab =
-            AXHelpers.findFirst(mainWindow, role: "AXButton", identifier: "chatrooms", maxDepth: 3) ??
-            AXHelpers.findFirst(mainWindow, role: "AXCheckBox", identifier: "chatrooms", maxDepth: 3)
-        if let chatroomsTab {
-            _ = AXHelpers.performAction(chatroomsTab, kAXPressAction as String)
-            Thread.sleep(forTimeInterval: 0.3)
+    func chatRows(in mainWindow: AXUIElement) throws -> [SendChatRow<AXUIElement>] {
+        guard AXHelpers.selectChatsTab(mainWindow) else {
+            throw AutomationError.sendFailed("Could not select the Chats tab")
         }
-
-        // 5. Find the chat row in the list
         guard let table = AXHelpers.chatListTable(mainWindow) else {
-            throw AutomationError.chatNotFound(chatName)
+            throw AutomationError.sendFailed("Could not find the chat list")
         }
-
-        let row: AXUIElement
-        if selfChat {
-            guard let selfRow = AXHelpers.findSelfChatRow(table) else {
-                throw AutomationError.chatNotFound("self-chat (나와의 채팅)")
-            }
-            row = selfRow
-        } else {
-            switch AXHelpers.lookupChatRow(table, chatName: chatName) {
-            case .found(let chatRow):
-                row = chatRow
-            case .notFound:
-                throw AutomationError.chatNotFound(chatName)
-            case .ambiguous(let names):
-                throw AutomationError.ambiguousChat(chatName, names)
+        return AXHelpers.chatRows(table).compactMap { row in
+            switch AXHelpers.chatRowLabel(row) {
+            case .name(let name): return SendChatRow(element: row, name: name)
+            case .unreadable: return SendChatRow(element: row, name: nil)
+            case .none: return nil
             }
         }
-
-        // 6. Open the chat via AX row selection + Enter (works even when off-screen).
-        //    Falls back to scroll-into-view + double-click if selection fails.
-        var opened = false
-        if AXHelpers.selectRow(row, in: table) {
-            Thread.sleep(forTimeInterval: 0.2)
-            AXHelpers.pressKey(keyCode: 36) // Enter to open
-            Thread.sleep(forTimeInterval: 0.5)
-            let checkWindows = AXHelpers.windows(app)
-            opened = checkWindows.contains { AXHelpers.identifier($0) != "Main Window" }
-        }
-        if !opened {
-            if let scrollArea = AXHelpers.chatListScrollArea(mainWindow) {
-                _ = AXHelpers.scrollRowToVisible(row, in: scrollArea)
-                Thread.sleep(forTimeInterval: 0.3)
-            }
-            AXHelpers.doubleClickElement(row)
-        }
-
-        // 7. Wait for the chat window to appear
-        var chatWindow: AXUIElement?
-        let windowDeadline = Date().addingTimeInterval(5.0)
-        while Date() < windowDeadline {
-            Thread.sleep(forTimeInterval: 0.5)
-            let updatedWindows = AXHelpers.windows(app)
-            chatWindow = updatedWindows.first(where: { AXHelpers.identifier($0) != "Main Window" })
-            if chatWindow != nil { break }
-        }
-        guard let chatWindow else {
-            throw AutomationError.inputFieldNotFound
-        }
-
-        // 8. Find the message input field
-        guard let inputField = findInputField(in: chatWindow) else {
-            throw AutomationError.inputFieldNotFound
-        }
-
-        // 9. Focus and type the message
-        _ = AXHelpers.performAction(chatWindow, kAXRaiseAction as String)
-        Thread.sleep(forTimeInterval: 0.3)
-        AXHelpers.clickElement(inputField)
-        Thread.sleep(forTimeInterval: 0.3)
-
-        if AXHelpers.setValue(inputField, message) {
-            Thread.sleep(forTimeInterval: 0.2)
-            AXHelpers.pressKey(keyCode: 36) // Return key
-        } else {
-            _ = AXHelpers.focus(inputField)
-            Thread.sleep(forTimeInterval: 0.1)
-            AXHelpers.typeText(message)
-            Thread.sleep(forTimeInterval: 0.2)
-            AXHelpers.pressKey(keyCode: 36) // Return key
-        }
-
-        // 10. Close the chat window
-        Thread.sleep(forTimeInterval: 0.3)
-        _ = AXHelpers.closeWindow(chatWindow)
     }
 
-    /// Find the message input AXTextArea in a chat window.
-    /// The input is in a top-level AXScrollArea that does NOT contain an AXTable (messages).
-    private func findInputField(in window: AXUIElement) -> AXUIElement? {
-        for child in AXHelpers.children(window) {
-            guard AXHelpers.role(child) == "AXScrollArea" else { continue }
-            // The message list scroll area contains an AXTable; the input one doesn't
-            let hasTable = AXHelpers.children(child).contains { AXHelpers.role($0) == "AXTable" }
-            if !hasTable {
-                // This scroll area should contain the input AXTextArea
-                for subchild in AXHelpers.children(child) {
-                    if AXHelpers.role(subchild) == "AXTextArea" {
-                        return subchild
-                    }
-                }
-            }
+    func isGroup(_ row: AXUIElement) -> Bool { AXHelpers.isGroupChatRow(row) }
+    func isSelfChat(_ row: AXUIElement) -> Bool { AXHelpers.isSelfChatRow(row) }
+
+    func openChat(_ row: AXUIElement, in mainWindow: AXUIElement) throws {
+        guard AXHelpers.performAction(mainWindow, kAXRaiseAction as String),
+              let table = AXHelpers.chatListTable(mainWindow) else {
+            throw AutomationError.sendFailed("Could not activate the chat list")
         }
-        return nil
+        wait(0.3)
+        guard AXHelpers.selectRow(row, in: table), AXHelpers.focus(table) else {
+            throw AutomationError.sendFailed("Could not select the chat in the list")
+        }
+        wait(0.2)
+        // No click fallback: the list re-sorts when messages arrive, so coordinates can hit another chat.
+        try pressReturn(validating: { self.selectedRow(in: table) == row && self.isFocused(table, in: mainWindow) })
     }
 
+    private func selectedRow(in table: AXUIElement) -> AXUIElement? {
+        var value: AnyObject?
+        guard AXUIElementCopyAttributeValue(table, kAXSelectedRowsAttribute as CFString, &value) == .success,
+              let rows = value as? [AXUIElement], rows.count == 1 else { return nil }
+        return rows[0]
+    }
+
+    /// The input is the AXTextArea in a scroll area that does not hold the message table.
+    func inputField(in window: AXUIElement) -> AXUIElement? {
+        let inputs = AXHelpers.children(window)
+            .filter { AXHelpers.role($0) == "AXScrollArea" }
+            .map { AXHelpers.children($0) }
+            .filter { area in !area.contains { AXHelpers.role($0) == "AXTable" } }
+            .flatMap { $0.filter { AXHelpers.role($0) == "AXTextArea" } }
+        return inputs.count == 1 ? inputs[0] : nil
+    }
+
+    func focusInput(_ input: AXUIElement, in window: AXUIElement) throws {
+        guard AXHelpers.performAction(window, kAXRaiseAction as String) else {
+            throw AutomationError.sendFailed("Could not raise the chat window")
+        }
+        wait(0.3)
+        guard AXHelpers.focus(input) else {
+            throw AutomationError.sendFailed("Could not focus the message input")
+        }
+        wait(0.1)
+    }
+
+    func isFocused(_ element: AXUIElement, in window: AXUIElement) -> Bool {
+        guard let pid = frontmostPid(), pid > 0,
+              let focusedWindow = focused(kAXFocusedWindowAttribute), sameElement(focusedWindow, window),
+              let focusedElement = focused(kAXFocusedUIElementAttribute) else { return false }
+        return sameElement(focusedElement, element)
+    }
+
+    private func focused(_ attribute: String) -> AXUIElement? {
+        guard let app else { return nil }
+        var value: AnyObject?
+        guard AXUIElementCopyAttributeValue(app, attribute as CFString, &value) == .success,
+              let value, CFGetTypeID(value) == AXUIElementGetTypeID() else { return nil }
+        return (value as! AXUIElement)
+    }
+
+    /// KakaoTalk's process ID, provided it is the frontmost app.
+    private func frontmostPid() -> pid_t? {
+        guard let app else { return nil }
+        var pid: pid_t = 0
+        guard AXUIElementGetPid(app, &pid) == .success,
+              NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else { return nil }
+        return pid
+    }
+
+    func setMessage(_ message: String, in input: AXUIElement) -> Bool { AXHelpers.setValue(input, message) }
+    func messageValue(in input: AXUIElement) -> String? { AXHelpers.value(input) }
+
+    func pressReturn(validating targetIsValid: () -> Bool) throws {
+        guard let down = CGEvent(keyboardEventSource: nil, virtualKey: 36, keyDown: true),
+              let up = CGEvent(keyboardEventSource: nil, virtualKey: 36, keyDown: false) else {
+            throw AutomationError.sendFailed("Could not create a key event")
+        }
+        guard targetIsValid(), let pid = frontmostPid() else {
+            throw AutomationError.sendFailed("The target or focus changed before pressing Return")
+        }
+        down.postToPid(pid)
+        up.postToPid(pid)
+    }
 }
 
 public enum AutomationError: Error, CustomStringConvertible {
     case noWindows
     case chatNotFound(String)
     case ambiguousChat(String, [String])
+    case wrongChatOpened(asked: String, opened: String)
     case inputFieldNotFound
     case sendFailed(String)
 
     public var description: String {
         switch self {
         case .noWindows:
-            return "KakaoTalk has no open windows"
+            return "KakaoTalk has no identifiable main window"
         case .chatNotFound(let name):
-            return "Chat '\(name)' not found in the chat list"
+            return "Chat '\(name)' not found in the chat list. Chats inside a folder, or hidden by the list's filter, cannot be opened."
         case .ambiguousChat(let name, let candidates):
             let list = candidates.map { "  - \($0)" }.joined(separator: "\n")
             return "Chat name '\(name)' matches \(candidates.count) chats — use the full name:\n\(list)"
+        case .wrongChatOpened(let asked, let opened):
+            return "Expected the chat '\(asked)' but '\(opened)' opened"
         case .inputFieldNotFound:
             return "Could not find the message input field"
         case .sendFailed(let msg):

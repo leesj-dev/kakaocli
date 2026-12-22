@@ -24,7 +24,7 @@ struct ChatsCommand: ParsableCommand {
         let reader = try openDatabase(dbPath: db, key: key)
         defer { reader.close() }
 
-        let chats = try reader.chats(limit: limit)
+        let chats = withHarvestedNames(try reader.chats(limit: limit))
 
         if json {
             let items = chats.map { chat -> [String: Any] in
@@ -55,73 +55,14 @@ struct ChatsCommand: ParsableCommand {
     }
 }
 
-func openDatabase(dbPath: String?, key: String?, userId userIdOverride: Int? = nil) throws -> DatabaseReader {
-    let path: String
-    let secureKey: String?
-
-    if let dbPath {
-        path = dbPath
-        secureKey = key
-    } else {
-        let uuid = try DeviceInfo.platformUUID()
-
-        // Try standard path: derive userId → derive dbName → find file
-        if let uid = try? (userIdOverride ?? DeviceInfo.userId()) {
-            let dbName = KeyDerivation.databaseName(userId: uid, uuid: uuid)
-            let candidates = [
-                "\(DeviceInfo.containerPath)/\(dbName)",
-                "\(DeviceInfo.containerPath)/\(dbName).db",
-            ]
-            if let found = candidates.first(where: { FileManager.default.fileExists(atPath: $0) }) {
-                path = found
-                secureKey = key ?? KeyDerivation.secureKey(userId: uid, uuid: uuid)
-                let reader = DatabaseReader(databasePath: path)
-                try reader.open(key: secureKey)
-                return reader
-            }
-        }
-
-        // Fallback: scan for DB file, then try candidate userIds
-        guard let discoveredPath = DeviceInfo.discoverDatabaseFile() else {
-            let uid = try userIdOverride ?? DeviceInfo.userId()
-            let dbName = KeyDerivation.databaseName(userId: uid, uuid: uuid)
-            throw KakaoError.databaseNotFound("\(DeviceInfo.containerPath)/\(dbName)")
-        }
-
-        // Try provided key first
-        if let key {
-            path = discoveredPath
-            secureKey = key
-        } else {
-            // Try each candidate userId to find the working key
-            let candidateIds: [Int]
-            if let override = userIdOverride {
-                candidateIds = [override]
-            } else {
-                var ids = (try? DeviceInfo.userId()).map { [$0] } ?? []
-                ids += DeviceInfo.candidateUserIds().filter { !ids.contains($0) }
-                candidateIds = ids
-            }
-
-            var foundKey: String?
-            for uid in candidateIds {
-                let candidateKey = KeyDerivation.secureKey(userId: uid, uuid: uuid)
-                let reader = DatabaseReader(databasePath: discoveredPath)
-                if reader.tryOpen(key: candidateKey) {
-                    reader.close()
-                    foundKey = candidateKey
-                    break
-                }
-            }
-
-            path = discoveredPath
-            secureKey = foundKey
-        }
+/// Fill in names the database does not know from what `harvest` captured.
+func withHarvestedNames(_ chats: [Chat]) -> [Chat] {
+    guard chats.contains(where: { $0.displayName == Chat.unknownName }) else { return chats }
+    let metadata = MetadataStore()
+    return chats.map { chat in
+        guard chat.displayName == Chat.unknownName, let name = metadata.name(for: chat.id) else { return chat }
+        return chat.renamed(name)
     }
-
-    let reader = DatabaseReader(databasePath: path)
-    try reader.open(key: secureKey)
-    return reader
 }
 
 func formatDate(_ date: Date) -> String {

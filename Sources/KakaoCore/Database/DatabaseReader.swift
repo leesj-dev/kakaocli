@@ -5,6 +5,8 @@ import Foundation
 public final class DatabaseReader: @unchecked Sendable {
     private var db: OpaquePointer?
     public let databasePath: String
+    /// The key the database was opened with.
+    public private(set) var openedKey: String?
 
     public init(databasePath: String) {
         self.databasePath = databasePath
@@ -37,11 +39,14 @@ public final class DatabaseReader: @unchecked Sendable {
                     throw KakaoError.databaseOpenFailed(msg)
                 }
 
+                sqlite3_busy_timeout(db, Self.busyTimeoutMs)
+
                 do {
                     try exec("PRAGMA cipher_default_compatibility = \(compat)")
                     let escapedKey = key.replacingOccurrences(of: "'", with: "''")
                     try exec("PRAGMA KEY='\(escapedKey)'")
                     try exec("SELECT count(*) FROM sqlite_master")
+                    openedKey = key
                     return // success
                 } catch {
                     continue
@@ -61,8 +66,12 @@ public final class DatabaseReader: @unchecked Sendable {
                 let msg = db.flatMap { String(cString: sqlite3_errmsg($0)) } ?? "unknown"
                 throw KakaoError.databaseOpenFailed(msg)
             }
+            sqlite3_busy_timeout(db, Self.busyTimeoutMs)
         }
     }
+
+    /// How long a read waits for KakaoTalk to finish a write or checkpoint.
+    private static let busyTimeoutMs: Int32 = 3000
 
     /// Try opening the database with a key. Returns true if the key is valid.
     public func tryOpen(key: String) -> Bool {
@@ -92,7 +101,8 @@ public final class DatabaseReader: @unchecked Sendable {
                    u.displayName, u.friendNickName, u.nickName,
                    r.displayMemberIds,
                    m.content,
-                   o.linkName
+                   o.linkName,
+                   COALESCE(r.linkId, 0)
             FROM NTChatRoom r
             LEFT JOIN NTUser u ON r.directChatMemberUserId = u.userId AND u.linkId = 0
             LEFT JOIN NTChatMeta m ON r.chatId = m.chatId AND m.type = 3
@@ -108,11 +118,14 @@ public final class DatabaseReader: @unchecked Sendable {
             let openLinkName = nonEmpty(row.string(12))
             let directName = nonEmpty(row.string(7)) ?? nonEmpty(row.string(8)) ?? nonEmpty(row.string(9))
             let memberName = resolveDisplayMemberNames(row.blob(10), userNames: userNames)
-            let name = chatName ?? groupTitle ?? openLinkName ?? directName ?? memberName ?? "(unknown)"
+            let type = Chat.ChatType.from(rawInt: row.int(1), linkId: row.int64(13))
+            let name = chatName ?? groupTitle ?? openLinkName ?? directName ?? memberName
+                ?? (type == .memo ? "나와의 채팅" : Chat.unknownName)
 
             return Chat(
                 id: row.int64(0),
-                type: Chat.ChatType.from(rawInt: row.int(1)),
+                type: type,
+                rawType: row.int(1),
                 displayName: name,
                 memberCount: row.int(3),
                 lastMessageId: row.optionalInt64(4),
@@ -162,6 +175,18 @@ public final class DatabaseReader: @unchecked Sendable {
         return names.isEmpty ? nil : names.joined(separator: ", ")
     }
 
+    /// Open-chat participants only have a profile under the room's `linkId`; everyone else is stored
+    /// under `linkId = 0`. Both joins hit the `(userId, linkId)` primary key, so neither adds rows.
+    /// Requires `NTChatMessage m` and `NTChatRoom r` in the query.
+    private static let senderJoins = """
+        LEFT JOIN NTUser su ON su.userId = m.authorId AND su.linkId = r.linkId AND r.linkId != 0
+        LEFT JOIN NTUser su0 ON su0.userId = m.authorId AND su0.linkId = 0
+        """
+    private static let senderNameColumn = """
+        COALESCE(NULLIF(su.displayName, ''), NULLIF(su.friendNickName, ''), NULLIF(su.nickName, ''),
+                 NULLIF(su0.displayName, ''), NULLIF(su0.friendNickName, ''), NULLIF(su0.nickName, ''))
+        """
+
     /// Get messages for a chat, optionally filtered by time.
     public func messages(chatId: Int64? = nil, since: Date? = nil, limit: Int = 50) throws -> [Message] {
         var conditions: [String] = []
@@ -181,10 +206,11 @@ public final class DatabaseReader: @unchecked Sendable {
 
         let sql = """
             SELECT m.logId, m.chatId, m.authorId,
-                   COALESCE(u.displayName, u.friendNickName, u.nickName) as senderName,
+                   \(Self.senderNameColumn) as senderName,
                    m.message, m.type, m.sentAt
             FROM NTChatMessage m
-            LEFT JOIN NTUser u ON m.authorId = u.userId AND u.linkId = 0
+            LEFT JOIN NTChatRoom r ON m.chatId = r.chatId
+            \(Self.senderJoins)
             \(where_)
             ORDER BY m.sentAt DESC
             LIMIT ?
@@ -210,10 +236,11 @@ public final class DatabaseReader: @unchecked Sendable {
     public func search(query: String, limit: Int = 20) throws -> [Message] {
         let sql = """
             SELECT m.logId, m.chatId, m.authorId,
-                   COALESCE(u.displayName, u.friendNickName, u.nickName) as senderName,
+                   \(Self.senderNameColumn) as senderName,
                    m.message, m.type, m.sentAt
             FROM NTChatMessage m
-            LEFT JOIN NTUser u ON m.authorId = u.userId AND u.linkId = 0
+            LEFT JOIN NTChatRoom r ON m.chatId = r.chatId
+            \(Self.senderJoins)
             WHERE m.message LIKE ?
             ORDER BY m.sentAt DESC
             LIMIT ?
@@ -253,27 +280,29 @@ public final class DatabaseReader: @unchecked Sendable {
         return results.first.flatMap { $0 } ?? 0
     }
 
-    /// Get messages with logId strictly greater than the given value.
+    /// Get up to `limit` messages with `logId < id <= upTo`, oldest first.
     /// Returns SyncMessage structs suitable for JSON streaming.
-    public func messagesSince(logId: Int64, myUserId: Int64) throws -> [SyncMessage] {
+    public func messagesSince(
+        logId: Int64, upTo: Int64 = Int64.max - 1, myUserId: Int64, limit: Int = 500
+    ) throws -> [SyncMessage] {
         let sql = """
             SELECT m.logId, m.chatId,
                    COALESCE(NULLIF(r.chatName, ''), NULLIF(cm.content, ''), NULLIF(o.linkName, ''), NULLIF(u.displayName, ''), NULLIF(u.friendNickName, ''), NULLIF(u.nickName, '')) as chatName,
                    m.authorId,
-                   COALESCE(NULLIF(u2.displayName, ''), NULLIF(u2.friendNickName, ''), NULLIF(u2.nickName, '')) as senderName,
+                   \(Self.senderNameColumn) as senderName,
                    m.message, m.type, m.sentAt
             FROM NTChatMessage m
             LEFT JOIN NTChatRoom r ON m.chatId = r.chatId
             LEFT JOIN NTChatMeta cm ON r.chatId = cm.chatId AND cm.type = 3
             LEFT JOIN NTOpenLink o ON r.linkId = o.linkId
             LEFT JOIN NTUser u ON r.directChatMemberUserId = u.userId AND u.linkId = 0
-            LEFT JOIN NTUser u2 ON m.authorId = u2.userId AND u2.linkId = 0
-            WHERE m.logId > ? AND m.logId < \(Int64.max)
+            \(Self.senderJoins)
+            WHERE m.logId > ? AND m.logId <= ? AND m.logId < \(Int64.max)
             ORDER BY m.logId ASC
-            LIMIT 100
+            LIMIT ?
             """
         let formatter = ISO8601DateFormatter()
-        return try query(sql, bind: [.int64(logId)]) { row in
+        return try query(sql, bind: [.int64(logId), .int64(upTo), .int(limit)]) { row in
             SyncMessage(
                 type: "message",
                 logId: row.int64(0),
@@ -300,7 +329,8 @@ public final class DatabaseReader: @unchecked Sendable {
 
         let colCount = sqlite3_column_count(stmt)
         var results: [[Any]] = []
-        while sqlite3_step(stmt) == SQLITE_ROW {
+        var status = sqlite3_step(stmt)
+        while status == SQLITE_ROW {
             var row: [Any] = []
             for i in 0..<colCount {
                 switch sqlite3_column_type(stmt, i) {
@@ -310,14 +340,19 @@ public final class DatabaseReader: @unchecked Sendable {
                     row.append(sqlite3_column_double(stmt, i))
                 case SQLITE_TEXT:
                     row.append(String(cString: sqlite3_column_text(stmt, i)))
-                case SQLITE_NULL:
-                    row.append("")
+                case SQLITE_BLOB:
+                    // Base64 so binary columns (e.g. NTChatRoom.displayMemberIds) survive JSON.
+                    let count = Int(sqlite3_column_bytes(stmt, i))
+                    let data = sqlite3_column_blob(stmt, i).map { Data(bytes: $0, count: count) } ?? Data()
+                    row.append(data.base64EncodedString())
                 default:
-                    row.append("")
+                    row.append(NSNull())
                 }
             }
             results.append(row)
+            status = sqlite3_step(stmt)
         }
+        try checkFinished(status)
         return results
     }
 
@@ -362,7 +397,7 @@ public final class DatabaseReader: @unchecked Sendable {
         for (i, value) in bind.enumerated() {
             let idx = Int32(i + 1)
             switch value {
-            case .int(let v): sqlite3_bind_int(stmt, idx, Int32(v))
+            case .int(let v): sqlite3_bind_int64(stmt, idx, Int64(v))
             case .int64(let v): sqlite3_bind_int64(stmt, idx, v)
             case .double(let v): sqlite3_bind_double(stmt, idx, v)
             case .string(let v): sqlite3_bind_text(stmt, idx, v, -1, unsafeBitCast(-1, to: sqlite3_destructor_type.self))
@@ -371,10 +406,21 @@ public final class DatabaseReader: @unchecked Sendable {
         }
 
         var results: [T] = []
-        while sqlite3_step(stmt) == SQLITE_ROW {
+        var status = sqlite3_step(stmt)
+        while status == SQLITE_ROW {
             results.append(transform(Row(stmt: stmt!)))
+            status = sqlite3_step(stmt)
         }
+        try checkFinished(status)
         return results
+    }
+
+    /// A read that stops on anything but SQLITE_DONE is incomplete, not merely short.
+    private func checkFinished(_ status: Int32) throws {
+        guard status == SQLITE_DONE else {
+            let msg = db.flatMap { String(cString: sqlite3_errmsg($0)) } ?? "unknown"
+            throw KakaoError.sqlError("step (\(status)): \(msg)")
+        }
     }
 
     struct Row {
@@ -423,12 +469,14 @@ public final class DatabaseReader: @unchecked Sendable {
 }
 
 extension Chat.ChatType {
-    /// Map KakaoTalk's integer chat type to our enum.
-    static func from(rawInt: Int) -> Self {
-        // KakaoTalk uses integer types; exact mapping TBD via testing
+    /// Map KakaoTalk's integer chat type to our enum. Open chats are the rooms that carry a link.
+    static func from(rawInt: Int, linkId: Int64 = 0) -> Self {
+        if linkId != 0 { return .openChat }
         switch rawInt {
         case 0: return .direct
         case 1: return .group
+        case 2: return .channel
+        case 5: return .memo
         default: return .unknown
         }
     }

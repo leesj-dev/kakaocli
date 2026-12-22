@@ -8,7 +8,7 @@ struct SendCommand: ParsableCommand {
         abstract: "Send a message via UI automation"
     )
 
-    @Argument(help: "Chat name to send to (substring match), or any value with --self")
+    @Argument(help: "Chat name to send to (full name, or a part only one chat matches), or any value with --me")
     var chat: String
 
     @Argument(help: "Message text to send")
@@ -28,7 +28,7 @@ struct SendCommand: ParsableCommand {
             print("Steps: activate KakaoTalk → find chat '\(target)' → type message → press Enter")
             return
         }
-        try automator.sendMessage(to: chat, message: message, selfChat: selfChat)
-        print("Message sent to '\(target)'.")
+        let recipient = try automator.sendMessage(to: chat, message: message, selfChat: selfChat)
+        print("Message sent to '\(recipient)'.")
     }
 }

@@ -17,144 +17,58 @@ struct AuthCommand: ParsableCommand {
     @Option(name: .long, help: "Override device UUID instead of reading from ioreg")
     var uuid: String?
 
+    @Flag(name: .long, help: "Ignore the cached user ID and detect it again")
+    var refresh = false
+
     func run() throws {
-        // 1. Get device UUID
-        let deviceUUID: String
-        if let override = uuid {
-            deviceUUID = override
-        } else {
-            deviceUUID = try DeviceInfo.platformUUID()
-        }
+        let deviceUUID = try uuid ?? DeviceInfo.platformUUID()
         print("UUID: \(deviceUUID)")
 
-        // 2. Get user ID
-        let uid: Int?
-        if let override = userId {
-            uid = override
-            print("User ID: \(override) (override)")
-        } else {
-            do {
-                let detected = try DeviceInfo.userId()
-                uid = detected
-                print("User ID: \(detected)")
-            } catch {
-                uid = nil
-                let candidates = DeviceInfo.candidateUserIds()
-                print("User ID: auto-detection failed")
-                if !candidates.isEmpty {
-                    print("  Candidates from AlertKakaoIDsList: \(candidates.map(String.init).joined(separator: ", "))")
-                }
-            }
+        // Every account that has used this Mac leaves its own file; the newest is the active one.
+        let files = DeviceInfo.discoverDatabaseFiles()
+        guard !files.isEmpty else {
+            print("\nNo database file found in: \(DeviceInfo.containerPath)")
+            print("Open KakaoTalk once, and check that your terminal has Full Disk Access.")
+            throw ExitCode.failure
+        }
+        for file in files {
+            print("Discovered DB: \((file as NSString).lastPathComponent)")
         }
 
-        // 3. Show derived values if we have a userId
-        if let uid, verbose {
-            let dbName = KeyDerivation.databaseName(userId: uid, uuid: deviceUUID)
-            let secureKey = KeyDerivation.secureKey(userId: uid, uuid: deviceUUID)
-            print("Database name: \(dbName)")
-            print("Secure key: \(secureKey.prefix(16))...")
-        }
-
-        // 4. Discover database file
-        let discoveredDb = DeviceInfo.discoverDatabaseFile()
-        if let discoveredDb {
-            let name = (discoveredDb as NSString).lastPathComponent
-            print("Discovered DB: \(name)")
-        }
-
-        // 5. Try to find working userId + key combination
-        if let uid {
-            let dbName = KeyDerivation.databaseName(userId: uid, uuid: deviceUUID)
-            let candidates = [
-                "\(DeviceInfo.containerPath)/\(dbName)",
-                "\(DeviceInfo.containerPath)/\(dbName).db",
-            ]
-            if let dbPath = candidates.first(where: { FileManager.default.fileExists(atPath: $0) }) {
-                print("Database found: \(dbPath)")
-                let secureKey = KeyDerivation.secureKey(userId: uid, uuid: deviceUUID)
-                if try verifyDatabase(path: dbPath, key: secureKey) {
-                    DeviceInfo.saveCachedUserId(uid)
-                }
-                return
-            } else if verbose {
-                print("Derived DB name does not match any file")
-            }
-        }
-
-        // 6. Try discovered DB with candidate userIds
-        if let discoveredDb {
-            let candidateIds: [Int]
-            if let uid {
-                candidateIds = [uid] + DeviceInfo.candidateUserIds().filter { $0 != uid }
-            } else {
-                candidateIds = DeviceInfo.candidateUserIds()
-            }
-
-            if !candidateIds.isEmpty {
-                print("\nTrying candidate user IDs against discovered DB...")
-                for candidate in candidateIds {
-                    let candidateKey = KeyDerivation.secureKey(userId: candidate, uuid: deviceUUID)
-                    let reader = DatabaseReader(databasePath: discoveredDb)
-                    if reader.tryOpen(key: candidateKey) {
-                        print("  userId=\(candidate): OK")
-                        DeviceInfo.saveCachedUserId(candidate)
-                        let tables = try reader.schema()
-                        print("\nDatabase opened successfully with userId=\(candidate)!")
-                        print("Tables found: \(tables.count)")
-                        for table in tables {
-                            print("  - \(table.name)")
-                        }
-                        reader.close()
-                        return
-                    } else {
-                        if verbose {
-                            print("  userId=\(candidate): key mismatch")
-                        }
-                    }
-                }
-            }
-
-            // None of the candidate keys worked
-            print("\nNo candidate user ID produced a valid key.")
-            print("The database file exists but could not be decrypted.")
-            print("\nTo provide your user ID manually:")
-            print("  kakaocli auth --user-id <YOUR_KAKAO_USER_ID>")
-            print("\nTo find your user ID, check your KakaoTalk mobile app settings")
+        let location: DatabaseLocator.Location
+        do {
+            location = try DatabaseLocator.system(uuid: deviceUUID, userId: userId, refresh: refresh).locate()
+        } catch {
+            print("\nCould not open the database: \(error)")
+            print("To find your user ID, check your KakaoTalk mobile app settings")
             print("or search your plist: defaults read com.kakao.KakaoTalkMac")
             throw ExitCode.failure
         }
+        defer { location.reader.close() }
 
-        // 7. No DB found at all
-        print("\nNo database file found in: \(DeviceInfo.containerPath)")
-        let containerURL = URL(fileURLWithPath: DeviceInfo.containerPath)
-        if let files = try? FileManager.default.contentsOfDirectory(at: containerURL, includingPropertiesForKeys: nil) {
-            print("Container contents:")
-            for file in files where !file.lastPathComponent.hasSuffix("-shm") && !file.lastPathComponent.hasSuffix("-wal") {
-                print("  \(file.lastPathComponent)")
+        if let userId = location.userId {
+            print("User ID: \(userId)")
+            if verbose {
+                print("Database name: \(KeyDerivation.databaseName(userId: userId, uuid: deviceUUID))")
+                print("Secure key: \((location.key ?? "").prefix(16))...")
             }
-        } else {
-            print("  Could not list directory (check Full Disk Access)")
         }
-        throw ExitCode.failure
-    }
+        print("Database: \(location.path)")
 
-    @discardableResult
-    private func verifyDatabase(path: String, key: String) throws -> Bool {
-        let reader = DatabaseReader(databasePath: path)
-        do {
-            try reader.open(key: key)
-            let tables = try reader.schema()
-            print("\nDatabase opened successfully!")
-            print("Tables found: \(tables.count)")
-            for table in tables {
-                print("  - \(table.name)")
-            }
-            return true
-        } catch {
-            print("\nFailed to open database: \(error)")
-            print("This may mean the key is wrong or SQLCipher is needed.")
-            print("Install SQLCipher: brew install sqlcipher")
-            return false
+        let tables = try location.reader.schema()
+        print("\nDatabase opened successfully!")
+        print("Tables found: \(tables.count)")
+        for table in tables {
+            print("  - \(table.name)")
+        }
+
+        guard location.isMostRecent else {
+            print("\nWarning: this is not the most recently used database, which could not be opened.")
+            print("If you switched accounts, run: kakaocli auth --user-id <YOUR_KAKAO_USER_ID>")
+            throw ExitCode.failure
+        }
+        if let userId = location.userId, uuid == nil {
+            DeviceInfo.saveCachedUserId(userId)
         }
     }
 }

@@ -91,12 +91,13 @@ public enum AppLifecycle {
             if title.lowercased().contains("log in") || title == "로그인" {
                 return .loginScreen
             }
-            // Limit search depth to avoid AX tree storms on KakaoTalk 26.x with large chat lists.
-            if AXHelpers.findFirst(window, role: "AXImage", identifier: "Logo", maxDepth: 3) != nil {
-                return .loginScreen
-            }
+            // Check for the chat list first: it is a two-level lookup, while searching for the logo
+            // walks the window and gets slow on KakaoTalk 26.x with a large chat list.
             if AXHelpers.chatListTable(window) != nil {
                 return .loggedIn
+            }
+            if AXHelpers.findFirst(window, role: "AXImage", identifier: "Logo", maxDepth: 4) != nil {
+                return .loginScreen
             }
             return .loggedIn
         }

@@ -36,20 +36,30 @@ struct MessagesCommand: ParsableCommand {
         // Resolve chat name to ID if needed
         var resolvedChatId = chatId
         if let chatName = chat, resolvedChatId == nil {
-            let chats = try reader.chats(limit: 200)
-            if let found = chats.first(where: { $0.displayName.localizedCaseInsensitiveContains(chatName) }) {
-                resolvedChatId = found.id
-            } else {
-                print("Chat '\(chatName)' not found.")
-                print("Available chats:")
-                for c in chats.prefix(10) {
-                    print("  \(c.displayName)")
+            let chats = withHarvestedNames(try reader.chats(limit: Int(Int32.max)))
+            let candidates = chats.map { ChatNameMatcher.Candidate(name: $0.displayName, isGroup: $0.type != .direct) }
+            switch ChatNameMatcher.pick(chatName, from: candidates) {
+            case .found(let index):
+                resolvedChatId = chats[index].id
+            case .notFound:
+                fputs("Chat '\(chatName)' not found. Run `kakaocli chats` to see available names.\n", stderr)
+                throw ExitCode.failure
+            case .ambiguous:
+                fputs("Chat name '\(chatName)' matches several chats. Pass one of these with --chat-id:\n", stderr)
+                let matches = chats.filter { $0.displayName.localizedCaseInsensitiveContains(chatName) }
+                for chat in matches.prefix(20) {
+                    fputs("  [\(chat.id)] \(chat.displayName)\n", stderr)
                 }
                 throw ExitCode.failure
             }
         }
 
-        let sinceDate = since.flatMap { parseDuration($0) }
+        let sinceDate = try since.map { raw -> Date in
+            guard let date = parseDuration(raw) else {
+                throw ValidationError("Invalid --since '\(raw)'. Use a duration such as 30m, 24h or 7d.")
+            }
+            return date
+        }
         let messages = try reader.messages(chatId: resolvedChatId, since: sinceDate, limit: limit)
 
         if json {

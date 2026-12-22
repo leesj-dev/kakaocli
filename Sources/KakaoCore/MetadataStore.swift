@@ -14,7 +14,8 @@ public final class MetadataStore {
 
     private let filePath: String
     private var chats: [String: ChatInfo]
-    private var loadError: Error?
+    /// Set when the existing file could not be read. Saving is refused so it is never overwritten.
+    public private(set) var loadError: Error?
 
     public init(path: String? = nil) {
         if let path {

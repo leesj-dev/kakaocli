@@ -22,11 +22,15 @@ No external dependencies besides `sqlcipher` (Homebrew). The `CSQLCipher` system
 - **SQLCipher**: `PRAGMA cipher_default_compatibility = 3` (NOT `cipher_compatibility`)
 - **Container path**: `com.kakao.KakaoTalkMac` (NOT `KakaoTalk`)
 - **DB files**: No `.db` extension - raw hex filenames
-- **User ID**: Extracted from `FSChatWindowTransparency` plist key common suffix
+- **User ID**: `DatabaseLocator` tries the environment, cache and plist candidates, and detects the ID only when none opens the most recently written DB file
+- **Sync order**: `logId >> 23` is milliseconds, but rows are not committed in `logId` order. `SyncTracker` re-reads a trailing window instead of trusting a high-water mark
+- **Sender names**: open-chat profiles live under `NTUser.linkId = NTChatRoom.linkId`, everyone else under `linkId = 0`
 - **sqlcipher header**: `#include <sqlite3.h>` (NOT `<sqlcipher/sqlite3.h>`)
 
 ### UI Automation (AX)
 - **Self-chat**: Identified in UI by `"badge me"` AX image descriptor, NOT by name
+- **Sending** goes through `SendWorkflow`, which verifies the target before typing and before Return. Post keys with `postToPid`, never globally
+- **AX calls cost ~4 ms each** and the chat list can hold ~1000 rows, so read row details lazily
 - **Main window**: `id="Main Window"` for both login screen AND logged-in state
 - **Login screen vs logged-in**: Distinguish by window title ("Log in" vs "KakaoTalk") or Logo image
 - **Login fields**: Two regular `AXTextField` elements — email first, password second. Password is NOT `AXSecureTextField`.
@@ -57,7 +61,7 @@ No external dependencies besides `sqlcipher` (Homebrew). The `CSQLCipher` system
 - **Scrolling**: `cliclick m:X,Y` (move cursor, no click) then `peekaboo scroll --direction up --amount 100 --no-auto-focus`
 - **Activation order**: `activateAndRaise()` BEFORE scrolling — never activate right before clicking
 - **MetadataStore**: `~/.kakaocli/metadata.json` maps chatId → displayName, memberCount, chatType, messageCount
-- **Harvest name mapping is position-based** (UI row[i] → DB row[i]) — unreliable because UI order shifts when messages arrive. Use DB-based name resolution instead.
+- **Harvest pairs rows by identity** (`ChatRowPairing`): unique name first, then the last-message preview for chats the DB cannot name. Never pair by position — folders, pins and new messages shift the list.
 
 ### Database Name Resolution
 - **Direct chats**: `NTUser.friendNickName` or `displayName` via `directChatMemberUserId` JOIN (filter `linkId = 0`)

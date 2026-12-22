@@ -1,5 +1,19 @@
 # Changelog
 
+### Unreleased (fork)
+- `sync --follow` re-reads recent messages, so ones that KakaoTalk stores late or changes are no longer missed
+- `sync --since-log-id <id>` without `--follow` prints the stored messages after that ID and exits
+- `sync` follows a replaced database file and exits with an error when polling keeps failing or the account changes
+- Failed webhook batches are retried in order instead of dropped
+- Open-chat sender names are resolved
+- `send` verifies the opened chat's title and focus, sends keys only to KakaoTalk, and confirms delivery
+- `harvest` pairs rows with chats by name or preview instead of position
+- Database selection prefers the most recently used account; `auth --refresh` ignores the cached user ID
+- `messages --chat` refuses ambiguous names; an invalid `--since` is an error
+- `query` prints NULL as `null` and BLOBs as Base64; a failed read is an error instead of a short result
+- `chats` reports the types `open`, `channel` and `memo`
+- `--version` reports 0.6.0
+
 ### v0.5.0 - Chat Harvest (Phase 4)
 - `harvest` command: bulk-capture chat display names and load message history
 - Vision framework OCR to locate "View Previous Chats" button

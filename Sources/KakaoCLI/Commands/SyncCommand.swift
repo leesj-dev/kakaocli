@@ -17,8 +17,14 @@ struct SyncCommand: ParsableCommand {
     @Option(name: .long, help: "Poll interval in seconds (default: 2)")
     var interval: Double = 2.0
 
-    @Option(name: .long, help: "Start from this logId (default: latest)")
+    @Option(name: .long, help: "Emit messages after this logId (default: only new ones). Without --follow, print them and exit")
     var sinceLogId: Int64?
+
+    @Option(name: .long, help: "Seconds between re-reads of recent messages that catch late or changed ones (default: 60)")
+    var rescanInterval: Double = 60
+
+    @Option(name: .long, help: "How many hours back each re-read reaches (default: 168)")
+    var rescanHours: Double = 168
 
     @Option(name: .long, help: "Path to database file")
     var db: String?
@@ -26,10 +32,25 @@ struct SyncCommand: ParsableCommand {
     @Option(name: .long, help: "Database encryption key")
     var key: String?
 
+    func validate() throws {
+        guard interval > 0, rescanInterval > 0, rescanHours >= 0 else {
+            throw ValidationError("--interval and --rescan-interval must be positive, --rescan-hours must not be negative")
+        }
+        if let sinceLogId, sinceLogId < 0 { throw ValidationError("--since-log-id must not be negative") }
+        if let webhook, webhookURL == nil { throw ValidationError("Invalid webhook URL: \(webhook)") }
+    }
+
+    private var webhookURL: URL? {
+        guard let webhook, let url = URL(string: webhook), url.host != nil,
+              ["http", "https"].contains(url.scheme?.lowercased()) else { return nil }
+        return url
+    }
+
     func run() throws {
+        let accounts = DeviceInfo.activeAccountHashes()
         let (path, secureKey) = try resolveDatabasePath(dbPath: db, key: key)
 
-        if !follow && webhook == nil {
+        if !follow && webhook == nil && sinceLogId == nil {
             // One-shot: show current high-water mark
             let reader = DatabaseReader(databasePath: path)
             try reader.open(key: secureKey)
@@ -39,20 +60,46 @@ struct SyncCommand: ParsableCommand {
             return
         }
 
-        let webhookPublisher: WebhookPublisher?
-        if let webhookUrl = webhook, let url = URL(string: webhookUrl) {
-            webhookPublisher = WebhookPublisher(url: url)
-            fputs("Webhook: \(webhookUrl)\n", stderr)
-        } else {
-            webhookPublisher = nil
-        }
-
+        let usesDefaultDatabase = db == nil
         let watcher = DatabaseWatcher(
             databasePath: path,
             key: secureKey,
-            pollInterval: interval,
-            startFromLogId: sinceLogId
+            startFromLogId: sinceLogId,
+            options: .init(
+                pollInterval: interval,
+                rescanInterval: rescanInterval,
+                rescanWindow: rescanHours * 3600
+            ),
+            verifySource: {
+                let current = DeviceInfo.activeAccountHashes()
+                if usesDefaultDatabase, !accounts.isEmpty, !current.isEmpty, current != accounts {
+                    throw KakaoError.accountChanged
+                }
+            }
         )
+
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        let printMessages: ([SyncMessage]) -> Void = { messages in
+            for message in messages {
+                // NDJSON: one JSON object per line
+                if let data = try? encoder.encode(message), let line = String(data: data, encoding: .utf8) {
+                    print(line)
+                }
+            }
+            fflush(stdout)
+        }
+
+        if !follow && webhook == nil {
+            try watcher.catchUp(onMessages: printMessages)
+            return
+        }
+
+        let queue = webhookURL.map { url in
+            let publisher = WebhookPublisher(url: url)
+            fputs("Webhook: \(url.absoluteString)\n", stderr)
+            return WebhookQueue(log: { fputs("\($0)\n", stderr) }, publish: publisher.publish)
+        }
 
         // Handle Ctrl-C gracefully
         signal(SIGINT) { _ in
@@ -62,76 +109,16 @@ struct SyncCommand: ParsableCommand {
 
         fputs("Watching for new messages (poll every \(interval)s)...\n", stderr)
 
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.sortedKeys]
-
-        watcher.watch(
+        // Exits non-zero when polling keeps failing, so a supervisor can restart it.
+        try watcher.watch(
             onMessages: { messages in
-                for msg in messages {
-                    // NDJSON: one JSON object per line
-                    if let data = try? encoder.encode(msg),
-                       let line = String(data: data, encoding: .utf8) {
-                        print(line)
-                        fflush(stdout)
-                    }
-                }
-                // Also publish to webhook if configured
-                if let publisher = webhookPublisher {
-                    if !publisher.publish(messages) {
-                        fputs("Warning: webhook delivery failed\n", stderr)
-                    }
-                }
+                printMessages(messages)
+                queue?.enqueue(messages)
             },
             onError: { error in
                 fputs("Error: \(error)\n", stderr)
-            }
+            },
+            onPoll: { queue?.flush() }
         )
     }
-}
-
-/// Resolve database path and key without opening the database.
-func resolveDatabasePath(dbPath: String?, key: String?) throws -> (path: String, key: String?) {
-    if let dbPath {
-        return (dbPath, key)
-    }
-    let uuid = try DeviceInfo.platformUUID()
-
-    // Try standard path: derive userId → derive dbName → find file
-    if let uid = try? DeviceInfo.userId() {
-        let dbName = KeyDerivation.databaseName(userId: uid, uuid: uuid)
-        let candidates = [
-            "\(DeviceInfo.containerPath)/\(dbName)",
-            "\(DeviceInfo.containerPath)/\(dbName).db",
-        ]
-        if let found = candidates.first(where: { FileManager.default.fileExists(atPath: $0) }) {
-            let secureKey = key ?? KeyDerivation.secureKey(userId: uid, uuid: uuid)
-            return (found, secureKey)
-        }
-    }
-
-    // Fallback: scan for DB file, try candidate userIds for the key
-    guard let discoveredPath = DeviceInfo.discoverDatabaseFile() else {
-        let uid = try DeviceInfo.userId()
-        let dbName = KeyDerivation.databaseName(userId: uid, uuid: uuid)
-        throw KakaoError.databaseNotFound("\(DeviceInfo.containerPath)/\(dbName)")
-    }
-
-    if let key {
-        return (discoveredPath, key)
-    }
-
-    // Try candidate userIds to find a working key
-    var candidateIds = (try? DeviceInfo.userId()).map { [$0] } ?? [Int]()
-    candidateIds += DeviceInfo.candidateUserIds().filter { !candidateIds.contains($0) }
-    for uid in candidateIds {
-        let candidateKey = KeyDerivation.secureKey(userId: uid, uuid: uuid)
-        let reader = DatabaseReader(databasePath: discoveredPath)
-        if reader.tryOpen(key: candidateKey) {
-            reader.close()
-            return (discoveredPath, candidateKey)
-        }
-    }
-
-    // Return the discovered path without a key — caller will get a decryption error
-    return (discoveredPath, nil)
 }
