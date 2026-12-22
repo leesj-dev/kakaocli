@@ -7,6 +7,7 @@
 - Failed webhook batches are retried in order instead of dropped
 - Open-chat sender names are resolved
 - `send` verifies the opened chat's title and focus, sends keys only to KakaoTalk, and confirms delivery
+- `send --me` finds the self-chat in KakaoTalk 26.x, where its badge is gone, and brings KakaoTalk to the front before pressing keys
 - `harvest` pairs rows with chats by name or preview instead of position
 - Database selection prefers the most recently used account; `auth --refresh` ignores the cached user ID
 - `messages --chat` refuses ambiguous names; an invalid `--since` is an error

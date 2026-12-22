@@ -23,6 +23,8 @@ private final class FakeSendUI: SendUI {
     var openedRows: [String] = []
     var writes: [String] = []
     var returnCount = 0
+    var selectedLabel: String?
+    var afterOpen: (() -> Void)?
     var afterSet: (() -> Void)?
     var beforeReturn: (() -> Void)?
 
@@ -37,8 +39,11 @@ private final class FakeSendUI: SendUI {
     func chatRows(in mainWindow: String) throws -> [SendChatRow<String>] { rows }
     func isGroup(_ row: String) -> Bool { row.hasPrefix("team") }
     func isSelfChat(_ row: String) -> Bool { row.hasPrefix("me") }
-    func openChat(_ row: String, in mainWindow: String) throws {
+    func selectedRowShows(_ label: String, in mainWindow: String) -> Bool { selectedLabel == label }
+    func openChat(_ row: String, label: String, in mainWindow: String) throws {
         openedRows.append(row)
+        selectedLabel = label
+        afterOpen?()
         currentWindows = openedWindows
     }
     func inputField(in window: String) -> String? { inputAvailable ? window + "-input" : nil }
@@ -161,4 +166,39 @@ func sendRechecksTheTargetRightBeforeReturn(change: String, atReturn: Bool) {
 
     ui.rows.append(FakeSendUI.row("me-row-2", "나2"))
     #expect(throws: AutomationError.self) { try ui.send(to: "_", me: true) }
+}
+
+@Test(arguments: ["My Chatroom, Alice", "나와의 채팅, Alice", "나와의 채팅"])
+func selfChatIsFoundByItsLabelNotByTheOwnName(label: String) throws {
+    let ui = FakeSendUI()  // already lists a friend who is also called Alice
+    ui.rows.append(FakeSendUI.row("team-row", "My Chatroom, team"))
+    ui.rows.append(FakeSendUI.row("self-row", label))
+    ui.openedWindows = [FakeSendUI.window("main"), FakeSendUI.window("self-window", title: label)]
+    #expect(try ui.send(to: "_", me: true) == label)
+    #expect(ui.openedRows == ["self-row"])
+}
+
+@Test func selfChatIsRefusedWhenItCannotBeIdentified() {
+    let missing = FakeSendUI()
+    #expect(throws: AutomationError.self) { try missing.send(to: "_", me: true) }
+
+    let twice = FakeSendUI()
+    twice.rows = [FakeSendUI.row("a", "My Chatroom, Alice"), FakeSendUI.row("b", "나와의 채팅")]
+    #expect(throws: AutomationError.self) { try twice.send(to: "_", me: true) }
+    #expect(missing.openedRows.isEmpty && twice.openedRows.isEmpty)
+}
+
+@Test func selfChatWindowTitledWithTheOwnNameNeedsItsRowSelected() throws {
+    let ui = FakeSendUI()
+    ui.rows.append(FakeSendUI.row("self-row", "My Chatroom, Alice"))
+    ui.openedWindows = [FakeSendUI.window("main"), FakeSendUI.window("self-window", title: "Alice")]
+    #expect(try ui.send(to: "_", me: true) == "My Chatroom, Alice")
+    #expect(ui.writes == ["self-window-input"] && ui.returnCount == 1)
+
+    // The list moved and the friend called Alice opened instead.
+    let moved = FakeSendUI()
+    moved.rows.append(FakeSendUI.row("self-row", "My Chatroom, Alice"))
+    moved.afterOpen = { moved.selectedLabel = "Alice" }
+    #expect(throws: AutomationError.self) { try moved.send(to: "_", me: true) }
+    #expect(moved.writes.isEmpty && moved.returnCount == 0)
 }

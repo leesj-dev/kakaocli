@@ -59,7 +59,20 @@ final class KakaoSendUI: SendUI {
     func isGroup(_ row: AXUIElement) -> Bool { AXHelpers.isGroupChatRow(row) }
     func isSelfChat(_ row: AXUIElement) -> Bool { AXHelpers.isSelfChatRow(row) }
 
-    func openChat(_ row: AXUIElement, in mainWindow: AXUIElement) throws {
+    /// Reading a long chat list takes many seconds, so another app may be in front by now.
+    private func bringToFront() throws {
+        guard let app else { throw AutomationError.sendFailed("KakaoTalk is not ready") }
+        // macOS may ignore activate() from a background process; the accessibility attribute still works.
+        AXUIElementSetAttributeValue(app, kAXFrontmostAttribute as CFString, true as CFTypeRef)
+        for _ in 0..<20 {
+            wait(0.1)
+            if frontmostPid() != nil { return }
+        }
+        throw AutomationError.sendFailed("Could not bring KakaoTalk to the front")
+    }
+
+    func openChat(_ row: AXUIElement, label: String, in mainWindow: AXUIElement) throws {
+        try bringToFront()
         guard AXHelpers.performAction(mainWindow, kAXRaiseAction as String),
               let table = AXHelpers.chatListTable(mainWindow) else {
             throw AutomationError.sendFailed("Could not activate the chat list")
@@ -70,7 +83,15 @@ final class KakaoSendUI: SendUI {
         }
         wait(0.2)
         // No click fallback: the list re-sorts when messages arrive, so coordinates can hit another chat.
-        try pressReturn(validating: { self.selectedRow(in: table) == row && self.isFocused(table, in: mainWindow) })
+        try pressReturn(validating: {
+            self.selectedRow(in: table) == row && AXHelpers.chatRowName(row) == label
+                && self.isFocused(table, in: mainWindow)
+        })
+    }
+
+    func selectedRowShows(_ label: String, in mainWindow: AXUIElement) -> Bool {
+        guard let table = AXHelpers.chatListTable(mainWindow), let row = selectedRow(in: table) else { return false }
+        return AXHelpers.chatRowName(row) == label
     }
 
     private func selectedRow(in table: AXUIElement) -> AXUIElement? {
@@ -91,6 +112,7 @@ final class KakaoSendUI: SendUI {
     }
 
     func focusInput(_ input: AXUIElement, in window: AXUIElement) throws {
+        try bringToFront()
         guard AXHelpers.performAction(window, kAXRaiseAction as String) else {
             throw AutomationError.sendFailed("Could not raise the chat window")
         }
@@ -119,10 +141,12 @@ final class KakaoSendUI: SendUI {
     /// KakaoTalk's process ID, provided it is the frontmost app.
     private func frontmostPid() -> pid_t? {
         guard let app else { return nil }
+        // Ask KakaoTalk itself: NSWorkspace's answer goes stale in a process without a running event loop.
+        var frontmost: AnyObject?
+        guard AXUIElementCopyAttributeValue(app, kAXFrontmostAttribute as CFString, &frontmost) == .success,
+              frontmost as? Bool == true else { return nil }
         var pid: pid_t = 0
-        guard AXUIElementGetPid(app, &pid) == .success,
-              NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else { return nil }
-        return pid
+        return AXUIElementGetPid(app, &pid) == .success ? pid : nil
     }
 
     func setMessage(_ message: String, in input: AXUIElement) -> Bool { AXHelpers.setValue(input, message) }

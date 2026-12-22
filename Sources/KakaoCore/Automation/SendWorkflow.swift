@@ -26,7 +26,10 @@ protocol SendUI {
     func chatRows(in mainWindow: Element) throws -> [SendChatRow<Element>]
     func isGroup(_ row: Element) -> Bool
     func isSelfChat(_ row: Element) -> Bool
-    func openChat(_ row: Element, in mainWindow: Element) throws
+    /// Open the row, but only if it still shows `label`: the list re-sorts when messages arrive.
+    func openChat(_ row: Element, label: String, in mainWindow: Element) throws
+    /// Whether the one selected row of the chat list shows `label`.
+    func selectedRowShows(_ label: String, in mainWindow: Element) -> Bool
     func inputField(in window: Element) -> Element?
     func focusInput(_ input: Element, in window: Element) throws
     func isFocused(_ input: Element, in window: Element) -> Bool
@@ -62,9 +65,9 @@ struct ChatOpener<UI: SendUI> {
         return main.element
     }
 
-    /// Returns the chat window, whose title must equal `title`.
+    /// Returns the chat window, whose title must belong to the row labelled `title`.
     func open(_ row: UI.Element, title: String, main: UI.Element) throws -> UI.Element {
-        try ui.openChat(row, in: main)
+        try ui.openChat(row, label: title, in: main)
         for _ in 0..<10 {
             ui.wait(0.5)
             if let window = try chatWindow(title: title, main: main) { return window }
@@ -73,6 +76,9 @@ struct ChatOpener<UI: SendUI> {
     }
 
     /// The single open chat window, or nil when there is none. Throws when it is not `title`.
+    ///
+    /// The self-chat's window shows only the own name, which a friend's chat can share, so for that
+    /// one the row that opened it must also still be selected.
     func chatWindow(title: String, main: UI.Element) throws -> UI.Element? {
         let windows = ui.windows()
         let mains = windows.filter { $0.identifier == "Main Window" }
@@ -81,7 +87,12 @@ struct ChatOpener<UI: SendUI> {
         }
         let chats = windows.filter { !ui.sameElement($0.element, main) }
         guard let chat = chats.first else { return nil }
-        guard chats.count == 1, let opened = chat.title, Self.normalize(opened) == Self.normalize(title) else {
+        let isExpected = { (opened: String) in
+            if Self.normalize(opened) == Self.normalize(title) { return true }
+            guard let ownName = SelfChatLabel.ownName(in: title) else { return false }
+            return Self.normalize(opened) == Self.normalize(ownName) && ui.selectedRowShows(title, in: main)
+        }
+        guard chats.count == 1, let opened = chat.title, isExpected(opened) else {
             throw AutomationError.wrongChatOpened(
                 asked: title, opened: chats.map { $0.title ?? "(untitled)" }.joined(separator: ", ")
             )
@@ -91,6 +102,26 @@ struct ChatOpener<UI: SendUI> {
 
     private static func normalize(_ title: String) -> String {
         title.precomposedStringWithCanonicalMapping.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+}
+
+/// How KakaoTalk 26.x labels the self-chat: "My Chatroom, <own name>", in the app's language.
+///
+/// The own name alone is not enough: a friend's chat can have the same name.
+enum SelfChatLabel {
+    private static let titles = ["My Chatroom", "나와의 채팅"]
+
+    static func matches(_ name: String?) -> Bool {
+        guard let name = name?.precomposedStringWithCanonicalMapping else { return false }
+        return titles.contains(name) || ownName(in: name) != nil
+    }
+
+    /// The name after "My Chatroom, ", which is the title of the self-chat's window.
+    static func ownName(in label: String) -> String? {
+        let label = label.precomposedStringWithCanonicalMapping
+        guard let prefix = titles.map({ $0 + ", " }).first(where: label.hasPrefix) else { return nil }
+        let name = String(label.dropFirst(prefix.count))
+        return name.isEmpty ? nil : name
     }
 }
 
@@ -147,7 +178,9 @@ struct SendWorkflow<UI: SendUI> {
         from rows: [SendChatRow<UI.Element>], chatName: String, selfChat: Bool
     ) throws -> (UI.Element, String) {
         if selfChat {
-            let matches = rows.filter { ui.isSelfChat($0.element) }
+            // Older KakaoTalk versions mark the row with a badge instead. That takes a slower check.
+            var matches = rows.filter { SelfChatLabel.matches($0.name) && !ui.isGroup($0.element) }
+            if matches.isEmpty { matches = rows.filter { ui.isSelfChat($0.element) } }
             guard let row = matches.first else { throw AutomationError.chatNotFound("self-chat (나와의 채팅)") }
             guard matches.count == 1, let name = row.name, !name.isEmpty else {
                 throw AutomationError.sendFailed("Could not identify the self-chat")

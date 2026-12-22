@@ -271,7 +271,7 @@ public enum AXHelpers {
         }
     }
 
-    /// The self-chat row carries a "badge me" image; its name is not a reliable marker.
+    /// Before KakaoTalk 26.x the self-chat row carried a "badge me" image; see `SelfChatLabel` for newer versions.
     public static func isSelfChatRow(_ row: AXUIElement) -> Bool {
         children(row).contains { cell in
             children(cell).contains { (description($0) ?? "").contains("badge me") }

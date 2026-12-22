@@ -172,7 +172,7 @@ kakaocli send --me _ "message"         # Send to self-chat (나와의 채팅)
 kakaocli send --dry-run "name" "msg"   # Preview without sending
 ```
 
-`send` accepts a full chat name, or a part of a name that only one chat matches, and refuses when it is ambiguous. It types only after checking that the window that opened has that chat's title, and reports an error if KakaoTalk does not accept the message. Chats inside a folder, or hidden by the chat list's filter, cannot be opened. With a long chat list, reading the names takes a while.
+`send` accepts a full chat name, or a part of a name that only one chat matches, and refuses when it is ambiguous. It types only after checking that the window that opened has that chat's title, and reports an error if KakaoTalk does not accept the message. Chats inside a folder, or hidden by the chat list's filter, cannot be opened. With a long chat list, reading the names takes a while. `send` closes open chat windows and brings KakaoTalk to the front; it stops without sending if another chat is opened meanwhile.
 
 ### Sync / 동기화
 
